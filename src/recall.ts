@@ -1,5 +1,5 @@
 import { Database, SQLiteError } from "bun:sqlite";
-import { statSync } from "node:fs";
+import { rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -75,15 +75,25 @@ const leaves = (value: Json | undefined): string => {
   return typeof value === "object" ? Object.values(value).map(leaves).join(" ") : String(value);
 };
 
-const call = (name: string | undefined, input: Json | undefined): string =>
-  `${name ?? ""} ${clip(leaves(input))}`;
+const reminders = /<system-reminder>[\s\S]*?<\/system-reminder>/gu;
+const searching = /(?:commonplace|hex|memo)(?: |__)recall\b/u;
+const pointing = /\.jsonl:\d+|"session:(?:claude|codex|pi):/u;
+
+const call = (name: string | undefined, input: Json | undefined): string => {
+  const text = `${name ?? ""} ${clip(leaves(input))}`;
+
+  return searching.test(text) ? "" : text;
+};
+
+const result = (text: string): string =>
+  pointing.test(text) ? "" : clip(text.replaceAll(reminders, ""), LONGEST / 2);
 
 const isParts = (content: Content | undefined): content is readonly Part[] =>
   Array.isArray(content);
 
-const textOf = (content: Content | undefined): string => {
+const spoken = (content: Content | undefined): string => {
   if (!isParts(content)) {
-    return content ?? "";
+    return (content ?? "").replaceAll(reminders, "");
   }
 
   return content
@@ -100,6 +110,23 @@ const textOf = (content: Content | undefined): string => {
           return part.thinking ?? "";
         }
 
+        default: {
+          return "";
+        }
+      }
+    })
+    .join("\n")
+    .replaceAll(reminders, "");
+};
+
+const done = (content: Content | undefined): string => {
+  if (!isParts(content)) {
+    return "";
+  }
+
+  return content
+    .map((part) => {
+      switch (part.type ?? "") {
         case "tool_use": {
           return call(part.name, part.input);
         }
@@ -109,7 +136,7 @@ const textOf = (content: Content | undefined): string => {
         }
 
         case "tool_result": {
-          return clip(textOf(part.content), LONGEST / 2);
+          return result(spoken(part.content));
         }
 
         default: {
@@ -120,17 +147,15 @@ const textOf = (content: Content | undefined): string => {
     .join("\n");
 };
 
-const reminders = /<system-reminder>[\s\S]*?<\/system-reminder>/gu;
-
 const codexSaid = (payload: NonNullable<Entry["payload"]>): Said | null => {
   const { type, role } = payload;
 
   if (type === "message" && (role === "user" || role === "assistant")) {
-    return { role: role === "user" ? "user" : "agent", text: textOf(payload.content) };
+    return { role: role === "user" ? "user" : "agent", text: spoken(payload.content) };
   }
 
   if (type === "reasoning") {
-    return { role: "agent", text: textOf(payload.summary) };
+    return { role: "agent", text: spoken(payload.summary) };
   }
 
   if (type === "function_call" || type === "custom_tool_call") {
@@ -138,7 +163,7 @@ const codexSaid = (payload: NonNullable<Entry["payload"]>): Said | null => {
   }
 
   if (type === "function_call_output" || type === "custom_tool_call_output") {
-    return { role: "tool", text: clip(leaves(payload.output), LONGEST / 2) };
+    return { role: "tool", text: result(leaves(payload.output)) };
   }
 
   return null;
@@ -162,13 +187,13 @@ const said = (entry: Entry): Said | null => {
     return null;
   }
 
-  if (role === "user") {
-    const result = isParts(content) && content.some((part) => part.type === "tool_result");
-
-    return { role: result ? "tool" : "user", text: textOf(content).replaceAll(reminders, "") };
+  if (role === "tool") {
+    return { role, text: result(spoken(content)) };
   }
 
-  return { role, text: role === "tool" ? clip(textOf(content), LONGEST / 2) : textOf(content) };
+  const returned = isParts(content) && content.some((part) => part.type === "tool_result");
+
+  return { role: returned ? "tool" : role, text: `${spoken(content)}\n${done(content)}` };
 };
 
 const parse = (line: string): Entry | null => {
@@ -197,6 +222,8 @@ const uuid = /[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}/gu;
 const sessionOf = (file: string): string =>
   file.match(uuid)?.at(-1) ?? path.basename(file, ".jsonl");
 
+const VERSION = 2;
+
 const schema = `
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
@@ -212,6 +239,7 @@ const schema = `
   CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(
     text, content = '', contentless_delete = 1, tokenize = 'porter unicode61'
   );
+  PRAGMA user_version = ${VERSION};
 `;
 
 interface Held {
@@ -308,6 +336,7 @@ const indexFile = async (
   let cwd = kept?.cwd ?? null;
   let pending = new Uint8Array(0);
   const decoder = new TextDecoder();
+  const taken = new Set<number | bigint>();
 
   const take = (bytes: Uint8Array, begin: number, end: number) => {
     lines += 1;
@@ -315,7 +344,10 @@ const indexFile = async (
     cwd ??= entry?.cwd ?? entry?.payload?.cwd ?? null;
     const words = entry === null ? null : said(entry);
 
-    if (words !== null && words.text.trim() !== "") {
+    const key = Bun.hash(words?.text ?? "");
+
+    if (words !== null && words.text.trim() !== "" && !taken.has(key)) {
+      taken.add(key);
       write.line(
         {
           id,
@@ -355,9 +387,22 @@ const indexFile = async (
 };
 
 const connect = (file: string) => {
+  const stale = new Database(file, { create: true, strict: true });
+  const held = stale.query<{ user_version: number }, []>("PRAGMA user_version").get();
+  stale.close();
+
+  if (held?.user_version !== VERSION) {
+    for (const suffix of ["", "-wal", "-shm"]) {
+      rmSync(`${file}${suffix}`, { force: true });
+    }
+  }
+
   const db = new Database(file, { create: true, strict: true });
   db.run("PRAGMA busy_timeout = 60000");
-  db.run(schema);
+
+  if (held?.user_version !== VERSION) {
+    db.run(schema);
+  }
 
   return db;
 };
@@ -393,12 +438,20 @@ export const refresh = async (file: string): Promise<boolean> =>
     return true;
   })) ?? false;
 
-const quoted = (q: string) =>
-  q
-    .split(/\s+/u)
-    .filter(Boolean)
-    .map((word) => `"${word.replaceAll('"', '""')}"`)
-    .join(" ");
+const stopwords = new Set(
+  "a an and are as at be been by did do does for from had has have how i in is it my of on or our that the this to was we were what when where which who why with you".split(
+    " ",
+  ),
+);
+
+const wordsOf = (q: string): string[] => {
+  const all = q.split(/\s+/u).filter(Boolean);
+  const telling = all.filter((word) => !stopwords.has(word.toLowerCase().replaceAll(/\W/gu, "")));
+
+  return (telling.length > 0 ? telling : all).map((word) => `"${word.replaceAll('"', '""')}"`);
+};
+
+const syntax = /["*^():]|\b(?:AND|OR|NOT|NEAR)\b/u;
 
 interface Match {
   readonly agent: string;
@@ -421,7 +474,7 @@ const excerpt = async (match: Match, q: string): Promise<string> => {
     .catch(() => "");
 
   const entry = parse(raw);
-  const text = (entry === null ? "" : (said(entry)?.text ?? "")).replaceAll(/\s+/gu, " ");
+  const text = (entry === null ? "" : (said(entry)?.text ?? "")).replaceAll(/\s+/gu, " ").trim();
   const lower = text.toLowerCase();
 
   const hits = (q.toLowerCase().match(/[\p{L}\p{N}_]{3,}/gu) ?? [])
@@ -448,6 +501,11 @@ export interface RecallOptions {
   readonly until?: string | undefined;
 }
 
+const instant = (when: string | undefined): string | null =>
+  when === undefined
+    ? null
+    : new Date(/^\d{4}-\d{2}-\d{2}$/u.test(when) ? `${when}T00:00` : when).toISOString();
+
 export const recall = async (
   file: string,
   q: string,
@@ -467,25 +525,39 @@ export const recall = async (
   `);
 
   const run = (match: string) =>
-    query.all({ q: match, since: since ?? null, until: until ?? null, limit: limit * 20 });
+    query.all({ q: match, since: instant(since), until: instant(until), limit: limit * 20 });
 
-  const matches = (() => {
+  const sessions = (matches: readonly Match[]) =>
+    [...Map.groupBy(matches, (m) => m.session).values()].flatMap(([first]) =>
+      first === undefined ? [] : [first],
+    );
+
+  const plain = () => {
+    const words = wordsOf(q);
+    const every = sessions(run(words.join(" ")));
+
+    return every.length >= limit || words.length < 2
+      ? every
+      : sessions([...every, ...run(words.join(" OR "))]);
+  };
+
+  const best = (() => {
+    if (!syntax.test(q)) {
+      return plain();
+    }
+
     try {
-      return run(q);
+      return sessions(run(q));
     } catch (error) {
       if (error instanceof SQLiteError) {
-        return run(quoted(q));
+        return plain();
       }
 
       throw error;
     }
-  })();
+  })().slice(0, limit);
 
   db.close();
-
-  const best = [...Map.groupBy(matches, (m) => m.session).values()]
-    .flatMap(([first]) => (first === undefined ? [] : [first]))
-    .slice(0, limit);
 
   return await Promise.all(
     best.map(async (match) => ({

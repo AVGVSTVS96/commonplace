@@ -20,7 +20,7 @@ const usage = `commonplace: your personal data kit for agents
   commonplace search <query>     full-text search (FTS5 syntax works too)
   commonplace timeline           what you did, newest first  --since --until --verb
   commonplace show <id>          one record with its events and links
-  commonplace recall <query>     what agents said and did: the session file and line of each match  --since --until
+  commonplace recall <query>     what agents said and did: the session file and line of each match  --since --until (local time)
   commonplace stats              sources, freshness, kinds, verbs
   commonplace sync               snapshot every source due today, then rebuild if anything is new
   commonplace install            sync on its own: at login, on new messages, when a hook kicks it (macOS)
@@ -72,11 +72,21 @@ const lines = (hits: readonly Hit[]): string =>
     )
     .join("\n");
 
+const zone =
+  new Intl.DateTimeFormat("en-US", { timeZoneName: "short" })
+    .formatToParts()
+    .find((part) => part.type === "timeZoneName")?.value ?? "";
+
+const local = (at: string | null): string =>
+  at === null
+    ? ""
+    : `${new Date(at).toLocaleString("sv-SE", { dateStyle: "short", timeStyle: "short" })} ${zone}`;
+
 const pointers = (hits: readonly Pointer[]): string =>
   hits
     .map((hit) =>
       [
-        `${(hit.at ?? "").slice(0, 16).replace("T", " ")}  ${hit.agent}  ${hit.role}  ${hit.project ?? ""}`,
+        `${local(hit.at)}  ${hit.agent}  ${hit.role}  ${hit.project ?? ""}`,
         `  ${hit.file}:${hit.line}`,
         `  ${hit.text}`,
       ].join("\n"),

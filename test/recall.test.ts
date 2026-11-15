@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -114,6 +115,12 @@ afterAll(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
+const found = async (q: string) => {
+  const hits = await recall(index, q);
+
+  return hits.map((hit) => hit.id);
+};
+
 const where = async (q: string) => {
   const hits = await recall(index, q);
 
@@ -157,4 +164,50 @@ test("recall reads what was appended, waits for a whole line, and forgets delete
 
   rmSync(codex);
   expect(await where("terraform")).toEqual([]);
+});
+
+interface Part {
+  readonly type: string;
+  readonly name?: string;
+  readonly input?: { readonly command: string };
+  readonly content?: string;
+}
+
+const session = (id: string) => `${home}/.claude/projects/-work-rank/${id}.jsonl`;
+
+const says = (role: "user" | "assistant", content: string | readonly Part[], minute = 30) => ({
+  type: role,
+  timestamp: at(minute),
+  message: { role, content },
+});
+
+test("recall answers a plain question from the words that tell, and falls back to any of them", async () => {
+  const decided = "44444444-4444-4444-8444-444444444444";
+
+  write(session(decided), [says("user", "we decided to ship quokka on friday")]);
+
+  expect(await found("which session shipped the quokka on tuesday")).toEqual([
+    `session:claude:${decided}`,
+  ]);
+});
+
+test("recall keeps a repeated line once, and leaves out searches of the sessions", async () => {
+  const id = "66666666-6666-4666-8666-666666666666";
+  const retry = says("user", "continue the wombat turn");
+
+  write(session(id), [
+    retry,
+    retry,
+    says("assistant", [
+      { type: "tool_use", name: "Bash", input: { command: "commonplace recall numbat" } },
+    ]),
+    says("user", [{ type: "tool_result", content: `${claude}:3\n  numbat was here` }]),
+  ]);
+
+  expect(await where("numbat")).toEqual([]);
+
+  const db = new Database(index, { readonly: true });
+  const rows = db.query("SELECT count(*) AS n FROM words WHERE words MATCH 'wombat'").get();
+  db.close();
+  expect(rows).toEqual({ n: 1 });
 });
