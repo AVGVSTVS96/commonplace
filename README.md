@@ -26,7 +26,8 @@ It's a copy you own: about 1,400 lines in the core, plus one file per source. Bu
 
 - **Agents write the sources.** The [`add-source`](skills/add-source/SKILL.md) skill has your coding agent write one for any app or export you have, run it and check what landed.
 - **One shape for everything.** Every source becomes things, events and links, with IDs derived from content, so the same page saved in two apps is one record.
-- **Dated snapshots.** `commonplace sync` takes at most one snapshot per source per day, then rebuilds if anything is new. On a Mac, `commonplace install` runs it at login and when Messages changes, and the Claude Code plugin runs it when a session ends. Export sources update when you add a newer export.
+- **Dated snapshots.** `commonplace sync` takes one snapshot per source per day, or at the pace a source's `every` sets, then rebuilds if anything is new. On a Mac, `commonplace install` runs it at login and when Messages changes, and the Claude Code plugin runs it when a session ends. Export sources update when you add a newer export.
+- **The past, not the last minute.** Agents read the archive, never the service, so it's as fresh as the last snapshot. For what's happening right now, like an open PR or a text from a minute ago, they use the service's own tool beside it, like `gh`.
 - **You choose what you collect and expose.** Data stays in your local `data/` folder, which git ignores. Connected agents can read everything in the built archive, and may send what they read to their model provider. `drop` keeps matching messages out of new snapshots; `redact` keeps rows out of the database, and the raw snapshots stay on disk.
 
 ## Sources
