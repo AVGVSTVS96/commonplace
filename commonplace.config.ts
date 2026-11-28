@@ -4,6 +4,7 @@ import { prompts } from "./sources/prompts.ts";
 import raindrop from "./sources/raindrop.ts";
 import takeout from "./sources/takeout.ts";
 import xArchive from "./sources/x-archive.ts";
+import { x } from "./sources/x.ts";
 import { defineConfig } from "./src/config.ts";
 
 const secret =
@@ -12,6 +13,7 @@ const secret =
 export default defineConfig({
   sources: [
     xArchive,
+    x(),
     raindrop,
     takeout,
     prompts(),
