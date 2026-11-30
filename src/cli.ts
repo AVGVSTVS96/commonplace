@@ -17,11 +17,11 @@ import { sync } from "./sync.ts";
 
 const usage = `commonplace: your personal data kit for agents
 
-  commonplace search <query>     full-text search (FTS5 syntax works too)
+  commonplace search <query>     full-text search (FTS5 syntax works too)  --kind --verb --source --collection --since --until
   commonplace timeline           what you did, newest first  --since --until --verb
   commonplace show <id>          one record with its events and links
   commonplace recall <query>     what agents said and did: the session file and line of each match  --since --until (local time)
-  commonplace stats              sources, freshness, kinds, verbs
+  commonplace stats              sources, freshness, kinds, verbs, collections
   commonplace sync               snapshot every source due today, then rebuild if anything is new
   commonplace install            sync on its own: at login, on new messages, when a hook kicks it (macOS)
   commonplace build              rebuild the database from data/raw
@@ -45,6 +45,9 @@ const { values, positionals } = parseArgs({
     since: { type: "string" },
     until: { type: "string" },
     verb: { type: "string" },
+    kind: { type: "string" },
+    source: { type: "string" },
+    collection: { type: "string" },
     help: { type: "boolean", short: "h" },
   },
 });
@@ -102,7 +105,7 @@ const print = (
 
 switch (values.help === true ? "help" : (command ?? "help")) {
   case "search": {
-    const hits = store().search(rest.join(" "), limit);
+    const hits = store().search(rest.join(" "), { ...values, limit });
     print(hits, () => lines(hits));
     break;
   }
@@ -141,6 +144,14 @@ switch (values.help === true ? "help" : (command ?? "help")) {
         ),
         `kinds  ${stats.kinds.map((k) => `${k.kind} ${k.n}`).join(" · ")}`,
         `verbs  ${stats.verbs.map((v) => `${v.verb} ${v.n}`).join(" · ")}`,
+        ...(stats.collections.length > 0
+          ? [
+              `collections  ${stats.collections
+                .slice(0, 20)
+                .map((c) => `${c.collection} ${c.n}`)
+                .join(" · ")}`,
+            ]
+          : []),
       ].join("\n"),
     );
     break;

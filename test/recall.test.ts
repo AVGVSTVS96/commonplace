@@ -8,7 +8,14 @@ import { recall } from "../src/recall.ts";
 
 const home = mkdtempSync(`${tmpdir()}/commonplace-recall-`);
 const index = `${home}/recall.db`;
-const keys = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"] as const;
+
+const keys = [
+  "CLAUDE_CONFIG_DIR",
+  "CLAUDE_CONFIG_DIRS",
+  "CODEX_HOME",
+  "PI_CODING_AGENT_DIR",
+] as const;
+
 const saved = keys.map((key) => [key, process.env[key]] as const);
 
 const claude = `${home}/.claude/projects/-work-app/11111111-1111-4111-8111-111111111111.jsonl`;
@@ -210,4 +217,26 @@ test("recall keeps a repeated line once, and leaves out searches of the sessions
   const rows = db.query("SELECT count(*) AS n FROM words WHERE words MATCH 'wombat'").get();
   db.close();
   expect(rows).toEqual({ n: 1 });
+});
+
+test("recall indexes multiple Claude config directories when CLAUDE_CONFIG_DIRS is set", async () => {
+  const extraId = "77777777-7777-4777-8777-777777777777";
+  const extraFile = `${home}/.claude-alt/projects/-work-alt/${extraId}.jsonl`;
+  write(extraFile, [says("user", "capybara deployed from alternate profile", 40)]);
+
+  const previous = process.env["CLAUDE_CONFIG_DIRS"];
+  process.env["CLAUDE_CONFIG_DIRS"] = `${home}/.claude${path.delimiter}${home}/.claude-alt`;
+
+  try {
+    expect(await found("capybara")).toEqual([`session:claude:${extraId}`]);
+    expect(await found("ECONNREFUSED")).toEqual([
+      "session:claude:11111111-1111-4111-8111-111111111111",
+    ]);
+  } finally {
+    if (previous === undefined) {
+      Reflect.deleteProperty(process.env, "CLAUDE_CONFIG_DIRS");
+    } else {
+      process.env["CLAUDE_CONFIG_DIRS"] = previous;
+    }
+  }
 });

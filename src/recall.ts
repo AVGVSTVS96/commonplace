@@ -205,12 +205,25 @@ const parse = (line: string): Entry | null => {
   }
 };
 
+const claudeDirs = (home: string): readonly string[] => {
+  const many = process.env["CLAUDE_CONFIG_DIRS"]
+    ?.split(path.delimiter)
+    .map((dir) => dir.trim())
+    .filter((dir) => dir !== "");
+
+  if (many !== undefined && many.length > 0) {
+    return [...new Set(many)];
+  }
+
+  return [process.env["CLAUDE_CONFIG_DIR"] ?? `${home}/.claude`];
+};
+
 const shelves = () => {
   const home = homedir();
   const codex = process.env["CODEX_HOME"] ?? `${home}/.codex`;
 
   return [
-    { agent: "claude", dir: `${process.env["CLAUDE_CONFIG_DIR"] ?? `${home}/.claude`}/projects` },
+    ...claudeDirs(home).map((dir) => ({ agent: "claude", dir: `${dir}/projects` })),
     { agent: "codex", dir: `${codex}/sessions` },
     { agent: "codex", dir: `${codex}/archived_sessions` },
     { agent: "pi", dir: `${process.env["PI_CODING_AGENT_DIR"] ?? `${home}/.pi/agent`}/sessions` },

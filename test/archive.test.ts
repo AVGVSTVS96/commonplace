@@ -371,3 +371,44 @@ test("lines split on newlines only, so JSON text may hold a line separator", asy
     { text: "three" },
   ]);
 });
+
+test("search filters by kind, verb, source, collection, and dates, and stats lists collections", async () => {
+  const data = fixture();
+  snapshot(data, "notes", "2026-02-10", [
+    thing({ id: "note:recent", kind: "note", text: "memory architecture notes" }),
+    event({
+      verb: "saved",
+      thing: "note:recent",
+      collections: ["inspiration"],
+      ts: "2026-02-10T10:00:00.000Z",
+    }),
+  ]);
+  snapshot(data, "bookmarks", "2025-01-01", [
+    thing({ id: "url:old.example/mem", kind: "url", text: "memory architecture old link" }),
+    event({
+      verb: "liked",
+      thing: "url:old.example/mem",
+      ts: "2025-01-01T10:00:00.000Z",
+    }),
+  ]);
+  await build(config, data);
+  const store = open(paths(data).db);
+
+  expect(store.search("memory", { kind: "note" }).map((h) => h.id)).toEqual(["note:recent"]);
+  expect(store.search("memory", { verb: "liked" }).map((h) => h.id)).toEqual([
+    "url:old.example/mem",
+  ]);
+  expect(store.search("memory", { source: "notes" }).map((h) => h.id)).toEqual(["note:recent"]);
+  expect(store.search("memory", { collection: "inspiration" }).map((h) => h.id)).toEqual([
+    "note:recent",
+  ]);
+  expect(store.search("memory", { since: "2026-01-01" }).map((h) => h.id)).toEqual(["note:recent"]);
+  expect(store.search("", { collection: "inspiration" }).map((h) => h.id)).toEqual([
+    "saved:note:recent",
+  ]);
+  expect(store.stats().collections).toEqual([
+    { collection: "ideas", n: 1 },
+    { collection: "inspiration", n: 1 },
+    { collection: "reading", n: 1 },
+  ]);
+});

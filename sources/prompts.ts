@@ -200,34 +200,56 @@ const claudeTurn = (entry: Entry, file: string): Omit<Prompt, "model">[] => {
   );
 };
 
-const claude = async function* claude(since: string | null): AsyncGenerator<Prompt> {
-  const dir = `${process.env["CLAUDE_CONFIG_DIR"] ?? `${homedir()}/.claude`}/projects`;
+const claudeConfigDirs = (extra?: readonly string[]): readonly string[] => {
+  if (extra !== undefined && extra.length > 0) {
+    return [...new Set(extra)];
+  }
 
-  for (const file of await touched(dir, "*/*.jsonl", since)) {
-    const pending: Omit<Prompt, "model">[] = [];
-    let model: string | null = null;
+  const many = process.env["CLAUDE_CONFIG_DIRS"]
+    ?.split(path.delimiter)
+    .map((dir) => dir.trim())
+    .filter((dir) => dir !== "");
 
-    for await (const line of lines(file)) {
-      const entry = parse(line);
-      const said = entry?.message?.model;
+  if (many !== undefined && many.length > 0) {
+    return [...new Set(many)];
+  }
 
-      if (entry === null || entry.isSidechain === true) {
-        continue;
-      }
+  return [process.env["CLAUDE_CONFIG_DIR"] ?? `${homedir()}/.claude`];
+};
 
-      if (entry.type === "assistant" && said !== undefined && said !== "<synthetic>") {
-        model = said;
+const claude = async function* claude(
+  since: string | null,
+  dirs?: readonly string[],
+): AsyncGenerator<Prompt> {
+  for (const base of claudeConfigDirs(dirs)) {
+    const dir = `${base}/projects`;
 
-        for (const prompt of pending.splice(0)) {
-          yield { ...prompt, model };
+    for (const file of await touched(dir, "*/*.jsonl", since)) {
+      const pending: Omit<Prompt, "model">[] = [];
+      let model: string | null = null;
+
+      for await (const line of lines(file)) {
+        const entry = parse(line);
+        const said = entry?.message?.model;
+
+        if (entry === null || entry.isSidechain === true) {
+          continue;
         }
-      } else {
-        pending.push(...claudeTurn(entry, file));
-      }
-    }
 
-    for (const prompt of pending) {
-      yield { ...prompt, model };
+        if (entry.type === "assistant" && said !== undefined && said !== "<synthetic>") {
+          model = said;
+
+          for (const prompt of pending.splice(0)) {
+            yield { ...prompt, model };
+          }
+        } else {
+          pending.push(...claudeTurn(entry, file));
+        }
+      }
+
+      for (const prompt of pending) {
+        yield { ...prompt, model };
+      }
     }
   }
 };
@@ -333,9 +355,9 @@ const pi = async function* pi(since: string | null): AsyncGenerator<Prompt> {
   }
 };
 
-const scan = async (since: string | null): Promise<Prompt[]> =>
+const scan = async (since: string | null, dirs?: readonly string[]): Promise<Prompt[]> =>
   [
-    ...(await Array.fromAsync(claude(since))),
+    ...(await Array.fromAsync(claude(since, dirs))),
     ...(await Array.fromAsync(codex(since))),
     ...(await Array.fromAsync(pi(since))),
   ]
@@ -350,12 +372,21 @@ if (import.meta.main) {
   }
 }
 
-const scanOver = async (host: string, since: string | null): Promise<Prompt[]> => {
+const scanOver = async (
+  host: string,
+  since: string | null,
+  dirs?: readonly string[],
+): Promise<Prompt[]> => {
   const build = await Bun.build({ entrypoints: [import.meta.path], target: "bun" });
   const [bundle] = build.outputs;
 
+  const envVars = [
+    `COMMONPLACE_SINCE=${since ?? ""}`,
+    ...(dirs !== undefined && dirs.length > 0 ? [`CLAUDE_CONFIG_DIRS=${dirs.join(":")}`] : []),
+  ];
+
   const ssh = Bun.spawn(
-    ["ssh", "-o", "BatchMode=yes", host, `env COMMONPLACE_SINCE=${since ?? ""} bun run -`],
+    ["ssh", "-o", "BatchMode=yes", host, `env ${envVars.join(" ")} bun run -`],
     {
       stdin: new Blob([(await bundle?.text()) ?? ""]),
       stdout: "pipe",
@@ -400,9 +431,10 @@ interface Legacy {
 
 export interface PromptsOptions {
   readonly ssh?: string;
+  readonly claudeDirs?: readonly string[];
 }
 
-export const prompts = ({ ssh }: PromptsOptions = {}) =>
+export const prompts = ({ ssh, claudeDirs }: PromptsOptions = {}) =>
   defineSource({
     name: ssh === undefined ? "prompts" : `prompts-${ssh.replace(/^.*@/u, "")}`,
 
@@ -412,7 +444,9 @@ export const prompts = ({ ssh }: PromptsOptions = {}) =>
 
       await writeJsonl(
         `${dir}/prompts.jsonl`,
-        ssh === undefined ? await scan(dayBeforeSince) : await scanOver(ssh, dayBeforeSince),
+        ssh === undefined
+          ? await scan(dayBeforeSince, claudeDirs)
+          : await scanOver(ssh, dayBeforeSince, claudeDirs),
       );
     },
 
