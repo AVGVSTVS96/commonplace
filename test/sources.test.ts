@@ -1,17 +1,20 @@
 import { Database } from "bun:sqlite";
 import { expect, onTestFinished, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { github } from "../sources/github.ts";
 import { imessage } from "../sources/imessage.ts";
 import { mail } from "../sources/mail.ts";
+import { pigeon } from "../sources/pigeon.ts";
 import { prompts } from "../sources/prompts.ts";
 import raindrop from "../sources/raindrop.ts";
 import takeout from "../sources/takeout.ts";
 import xArchive, { postedAt } from "../sources/x-archive.ts";
 import { x } from "../sources/x.ts";
+import { build } from "../src/build.ts";
+import { defineConfig } from "../src/config.ts";
 import type { Extra, Json, Row } from "../src/schema.ts";
 import type { Source } from "../src/source.ts";
 
@@ -761,4 +764,270 @@ test("mail: fetch signs in with the password in ~/.netrc, keeps each message as 
   expect(
     Promise.resolve(cleartext.fetch?.({ dir: folder({}), since: null, state: folder({}) })),
   ).rejects.toThrow("in the clear");
+});
+
+const pigeonChats = [
+  {
+    id: "+12125550101",
+    source: "imessage",
+    name: "Mom",
+    people: [{ id: "+12125550101", name: "Mom" }],
+    group: false,
+    date: "2026-11-02T09:15:00-05:00",
+  },
+  {
+    id: "chat204",
+    source: "imessage",
+    name: "Book club",
+    people: [
+      { id: "+12125550101", name: "Mom" },
+      { id: "sam@example.com", name: "Sam" },
+    ],
+    group: true,
+  },
+  {
+    id: "-100123",
+    source: "telegram",
+    name: "",
+    people: [{ id: "4242", name: "Ana" }],
+    group: false,
+  },
+  {
+    id: "+12125550199",
+    source: "imessage",
+    name: "Filtered out",
+    people: [{ id: "+12125550199", name: "Filtered out" }],
+    group: false,
+  },
+];
+
+const pigeonMessages = [
+  {
+    id: "p:0/A1",
+    source: "imessage",
+    chat: { id: "+12125550101", name: "Mom" },
+    from: { id: "+12125550101", name: "Mom" },
+    text: "landed?",
+    date: "2026-11-02T09:15:00.250-05:00",
+    attachments: [],
+    service: "iMessage",
+  },
+  {
+    id: "p:0/A2",
+    source: "imessage",
+    chat: { id: "+12125550101", name: "Mom" },
+    from: { id: "me", name: "me" },
+    text: "yes!",
+    date: "2026-11-02T09:16:00-05:00",
+    attachments: [],
+    replyTo: "p:0/A1",
+    service: "SMS",
+  },
+  {
+    id: "p:0/B1",
+    source: "imessage",
+    chat: { id: "chat204", name: "Book club" },
+    from: { id: "sam@example.com", name: "Sam" },
+    text: "",
+    date: "2026-11-03T20:00:00+01:00",
+    attachments: [
+      { name: "cover.jpg", mime: "image/jpeg", path: "/Users/you/Library/Messages/cover.jpg" },
+      { name: "notes.txt" },
+    ],
+  },
+  {
+    id: "77",
+    source: "telegram",
+    chat: { id: "-100123", name: "" },
+    from: { id: "4242", name: "Ana" },
+    text: "[redacted]",
+    date: "2026-11-04T08:00:00Z",
+    attachments: [],
+    redacted: true,
+  },
+];
+
+const jsonLines = (items: readonly object[]) =>
+  items.map((item) => `${JSON.stringify(item)}\n`).join("");
+
+test("pigeon: chats and messages from every platform, sent or received, with their contacts", async () => {
+  const dir = folder({
+    "chats.jsonl": jsonLines(pigeonChats),
+    "messages.jsonl": jsonLines(pigeonMessages),
+  });
+
+  const rows = await rowsOf(pigeon(), dir);
+
+  expect(pick(rows, "thing")).toEqual([
+    like({
+      id: "chat:imessage:+12125550101",
+      kind: "chat",
+      title: "Mom",
+      extra: {
+        source: "imessage",
+        group: false,
+        people: [{ id: "+12125550101", name: "Mom" }],
+      },
+    }),
+    like({
+      id: "chat:imessage:chat204",
+      title: "Book club",
+      extra: {
+        source: "imessage",
+        group: true,
+        people: [
+          { id: "+12125550101", name: "Mom" },
+          { id: "sam@example.com", name: "Sam" },
+        ],
+      },
+    }),
+    like({
+      id: "chat:telegram:-100123",
+      title: "-100123",
+      extra: { source: "telegram", group: false, people: [{ id: "4242", name: "Ana" }] },
+    }),
+  ]);
+
+  expect(pick(rows, "event")).toEqual([
+    like({
+      verb: "received",
+      thing: "chat:imessage:+12125550101",
+      ts: "2026-11-02T14:15:00.250Z",
+      text: "landed?",
+      key: "imessage:p:0/A1",
+      extra: {
+        source: "imessage",
+        from: "+12125550101",
+        from_name: "Mom",
+        service: "iMessage",
+      },
+    }),
+    like({
+      verb: "sent",
+      ts: "2026-11-02T14:16:00.000Z",
+      text: "yes!",
+      key: "imessage:p:0/A2",
+      extra: {
+        source: "imessage",
+        from: null,
+        from_name: null,
+        service: "SMS",
+        reply_to: "p:0/A1",
+      },
+    }),
+    like({
+      verb: "received",
+      thing: "chat:imessage:chat204",
+      ts: "2026-11-03T19:00:00.000Z",
+      text: null,
+      key: "imessage:p:0/B1",
+      extra: {
+        source: "imessage",
+        from: "sam@example.com",
+        from_name: "Sam",
+        attachments: [
+          {
+            name: "cover.jpg",
+            mime: "image/jpeg",
+            path: "/Users/you/Library/Messages/cover.jpg",
+          },
+          { name: "notes.txt" },
+        ],
+      },
+    }),
+    like({
+      verb: "received",
+      thing: "chat:telegram:-100123",
+      ts: "2026-11-04T08:00:00.000Z",
+      key: "telegram:77",
+      extra: { source: "telegram", from: "4242", from_name: "Ana", redacted: true },
+    }),
+  ]);
+});
+
+test("pigeon: messages alone name their chats, without guessing group or people, and none are orphaned", async () => {
+  const data = folder({ "raw/pigeon/2026-11-05/messages.jsonl": jsonLines(pigeonMessages) });
+  const source = pigeon();
+  const rows = await rowsOf(source, `${data}/raw/pigeon/2026-11-05`);
+
+  expect(pick(rows, "thing")).toEqual([
+    like({ id: "chat:imessage:+12125550101", title: "Mom", extra: { source: "imessage" } }),
+    like({ id: "chat:imessage:chat204", title: "Book club", extra: { source: "imessage" } }),
+    like({ id: "chat:telegram:-100123", title: "-100123", extra: { source: "telegram" } }),
+  ]);
+
+  const built = await build(defineConfig({ sources: [source] }), data);
+
+  expect(built).toMatchObject({ things: 3, events: 4, orphans: 0 });
+});
+
+const fakePigeon = (messages: string, chats: string, failing = "") => {
+  const dir = folder({ "messages.jsonl": messages, "chats.jsonl": chats });
+  const bin = `${dir}/pigeon`;
+  writeFileSync(
+    bin,
+    [
+      "#!/bin/sh",
+      `echo "$*" >> '${dir}/calls'`,
+      `if [ "$1" = '${failing}' ]; then echo "  $1 broke  " >&2; exit 3; fi`,
+      `if [ "$1" = read ]; then cat '${dir}/messages.jsonl'; else cat '${dir}/chats.jsonl'; fi`,
+      "",
+    ].join("\n"),
+  );
+  chmodSync(bin, 0o755);
+
+  return { bin, calls: () => readFileSync(`${dir}/calls`, "utf-8").trim().split("\n") };
+};
+
+test("pigeon: fetch reads messages, then chats, a day before the last snapshot, and checks both", async () => {
+  const fake = fakePigeon(jsonLines(pigeonMessages), jsonLines(pigeonChats));
+  const dir = folder({});
+  await pigeon({ bin: fake.bin }).fetch?.({ dir, since: null, state: folder({}) });
+
+  expect(fake.calls()).toEqual(["read --all --json", "chats --all --json"]);
+  expect(await Bun.file(`${dir}/messages.jsonl`).text()).toBe(jsonLines(pigeonMessages));
+  expect(await Bun.file(`${dir}/chats.jsonl`).text()).toBe(jsonLines(pigeonChats));
+
+  await pigeon({ bin: fake.bin }).fetch?.({
+    dir: folder({}),
+    since: "2026-10-15",
+    state: folder({}),
+  });
+
+  expect(fake.calls().slice(2)).toEqual([
+    "read --all --since 2026-10-14 --json",
+    "chats --all --json",
+  ]);
+
+  for (const failing of ["read", "chats"]) {
+    const broken = fakePigeon(jsonLines(pigeonMessages), jsonLines(pigeonChats), failing);
+
+    expect(
+      Promise.resolve(
+        pigeon({ bin: broken.bin }).fetch?.({ dir: folder({}), since: null, state: folder({}) }),
+      ),
+    ).rejects.toThrow(`exited 3: ${failing} broke`);
+  }
+
+  const malformed = fakePigeon(
+    `${jsonLines(pigeonMessages.slice(0, 1))}{"id":"x","source":"imessage","text":"cut off`,
+    jsonLines(pigeonChats),
+  );
+
+  expect(
+    Promise.resolve(
+      pigeon({ bin: malformed.bin }).fetch?.({ dir: folder({}), since: null, state: folder({}) }),
+    ),
+  ).rejects.toThrow("messages.jsonl:2 is not a pigeon message");
+
+  const undated = fakePigeon(
+    jsonLines([{ ...pigeonMessages[0], date: "yesterday-ish" }]),
+    jsonLines(pigeonChats),
+  );
+
+  expect(
+    Promise.resolve(
+      pigeon({ bin: undated.bin }).fetch?.({ dir: folder({}), since: null, state: folder({}) }),
+    ),
+  ).rejects.toThrow("messages.jsonl:1 is not a pigeon message");
 });

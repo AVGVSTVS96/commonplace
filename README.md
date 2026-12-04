@@ -41,6 +41,7 @@ It's a copy you own: about 1,400 lines in the core, plus one file per source. Bu
 | `imessage` | every iMessage and SMS conversation                                                 | macOS, Full Disk Access                                 |
 | `x`        | your bookmarks with their folders, likes, posts and replies                         | `agent-browser`, [signed in to X](#x). No paid API key. |
 | `mail`     | every message you sent and received, from any provider with IMAP                    | an app password in `~/.netrc`, [set up](#mail)          |
+| `pigeon`   | every chat pigeon reads (iMessage, Telegram, …), contacts and filters applied       | `pigeon`, here or over ssh, [set up](#pigeon)           |
 
 ### From an export
 
@@ -107,6 +108,20 @@ sources: [github(), prompts(), mail({ host: "imap.gmail.com", user: "you@gmail.c
 ```
 
 `addresses` lists your other addresses, so mail from them counts as sent; `mailboxes` picks which to read; `name` names a second account's source. The password can also come from the file `$NETRC` names. Bridge on localhost takes `port: 1143, tls: false`. Mail is private: add `redact` rules for anything agents shouldn't read.
+
+### Pigeon
+
+`pigeon` reads your messages through [pigeon](https://github.com/AVGVSTVS96/pigeon), from every source it's set up for, with its contact names and filters already applied. Add it to `sources` in `commonplace.config.ts`:
+
+```ts
+import { pigeon } from "./sources/pigeon.ts";
+
+sources: [github(), prompts(), pigeon()],
+```
+
+`pigeon({ ssh: "you@mac" })` runs it on another machine, like the Mac that has your messages; pass `bin` (e.g. `"~/.bun/bin/pigeon"`) if `pigeon` isn't on the remote non-interactive `PATH` (`bun` must be on that `PATH`, and macOS Remote Login needs Full Disk Access).
+
+Use `imessage()` or `pigeon()`, not both, or every iMessage is archived twice. pigeon filters what it hands over, so a filter you add to pigeon later keeps those messages out of new snapshots only; add a `redact` rule to hide them from the ones already taken.
 
 ### Written by your agent
 
