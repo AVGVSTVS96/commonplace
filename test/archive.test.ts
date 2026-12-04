@@ -17,7 +17,7 @@ import { event, link, thing, urlRef } from "../src/schema.ts";
 import type { Row } from "../src/schema.ts";
 import { defineSource, jsonl } from "../src/source.ts";
 import { open } from "../src/store.ts";
-import { sync } from "../src/sync.ts";
+import { locked, sync } from "../src/sync.ts";
 
 const fromFile = (name: string) =>
   defineSource({ name, rows: ({ dir }) => jsonl<Row>(`${dir}/rows.jsonl`) });
@@ -411,4 +411,13 @@ test("search filters by kind, verb, source, collection, and dates, and stats lis
     { collection: "inspiration", n: 1 },
     { collection: "reading", n: 1 },
   ]);
+});
+
+test("an empty or corrupt sync lock file is replaced instead of blocking forever", async () => {
+  const lock = `${scratch()}/sync.lock`;
+  writeFileSync(lock, "");
+  expect(await locked(lock, async () => await Promise.resolve("ok"))).toBe("ok");
+
+  writeFileSync(lock, "not-a-pid");
+  expect(await locked(lock, async () => await Promise.resolve("ok"))).toBe("ok");
 });
