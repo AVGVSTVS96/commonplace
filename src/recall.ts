@@ -1,292 +1,117 @@
 import { Database, SQLiteError } from "bun:sqlite";
-import { rmSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 
-import type { Json } from "./schema.ts";
 import { locked } from "./sync.ts";
+import type { Speaker, TranscriptProvider } from "./transcripts.ts";
+import { clip, transcriptLine } from "./transcripts.ts";
+
+export { speakers } from "./transcripts.ts";
+
+export type { Speaker } from "./transcripts.ts";
 
 export interface Pointer {
   readonly id: string;
   readonly at: string | null;
   readonly agent: string;
-  readonly role: string;
+  readonly speaker: Speaker;
   readonly project: string | null;
-  readonly file: string;
   readonly line: number;
   readonly text: string;
 }
 
-interface Part {
-  readonly type?: string;
-  readonly text?: string;
-  readonly thinking?: string;
-  readonly name?: string;
-  readonly input?: Json;
-  readonly arguments?: Json;
-  readonly content?: Content;
+const uuid = /[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}/giu;
+
+const sessionOf = (file: string): string => {
+  const name = path.basename(file, ".jsonl");
+
+  return name.match(uuid)?.at(-1) ?? name;
+};
+
+export interface SessionIndex {
+  readonly file: string;
+  readonly providers: ReadonlyMap<string, TranscriptProvider>;
 }
 
-type Content = string | readonly Part[];
+export const sessionIndex = (
+  file: string,
+  providers: readonly TranscriptProvider[] = [],
+): SessionIndex | undefined => {
+  const selected = new Map(providers.map((p) => [p.name, p]));
 
-interface Entry {
-  readonly type?: string;
-  readonly timestamp?: string;
-  readonly cwd?: string;
-  readonly isMeta?: boolean;
-  readonly message?: { readonly role?: string; readonly content?: Content };
-  readonly payload?: {
-    readonly type?: string;
-    readonly role?: string;
-    readonly cwd?: string;
-    readonly name?: string;
-    readonly input?: Json;
-    readonly arguments?: Json;
-    readonly output?: Json;
-    readonly content?: Content;
-    readonly summary?: readonly Part[];
-  };
-}
-
-type Role = "user" | "agent" | "tool";
-
-interface Said {
-  readonly role: Role;
-  readonly text: string;
-}
-
-const LONGEST = 4000;
-
-const clip = (text: string, length = LONGEST): string =>
-  text.length <= length
-    ? text
-    : `${text.slice(0, length * 0.75)} … ${text.slice(text.length - length / 4)}`;
-
-const leaves = (value: Json | undefined): string => {
-  if (value === undefined || value === null) {
-    return "";
+  if (selected.size !== providers.length) {
+    throw new Error("Session providers must have unique names.");
   }
 
-  if (Array.isArray(value)) {
-    return value.map(leaves).join(" ");
-  }
-
-  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- tool inputs are arbitrary JSON, read here for their words
-  return typeof value === "object" ? Object.values(value).map(leaves).join(" ") : String(value);
+  return selected.size === 0 ? undefined : { file, providers: selected };
 };
 
-const reminders = /<system-reminder>[\s\S]*?<\/system-reminder>/gu;
-const searching = /(?:commonplace|hex|memo)(?: |__)recall\b/u;
-const pointing = /\.jsonl:\d+|"session:(?:claude|codex|pi):/u;
-
-const call = (name: string | undefined, input: Json | undefined): string => {
-  const text = `${name ?? ""} ${clip(leaves(input))}`;
-
-  return searching.test(text) ? "" : text;
-};
-
-const result = (text: string): string =>
-  pointing.test(text) ? "" : clip(text.replaceAll(reminders, ""), LONGEST / 2);
-
-const isParts = (content: Content | undefined): content is readonly Part[] =>
-  Array.isArray(content);
-
-const spoken = (content: Content | undefined): string => {
-  if (!isParts(content)) {
-    return (content ?? "").replaceAll(reminders, "");
-  }
-
-  return content
-    .map((part) => {
-      switch (part.type ?? "") {
-        case "text":
-        case "input_text":
-        case "output_text":
-        case "summary_text": {
-          return part.text ?? "";
-        }
-
-        case "thinking": {
-          return part.thinking ?? "";
-        }
-
-        default: {
-          return "";
-        }
-      }
-    })
-    .join("\n")
-    .replaceAll(reminders, "");
-};
-
-const done = (content: Content | undefined): string => {
-  if (!isParts(content)) {
-    return "";
-  }
-
-  return content
-    .map((part) => {
-      switch (part.type ?? "") {
-        case "tool_use": {
-          return call(part.name, part.input);
-        }
-
-        case "toolCall": {
-          return call(part.name, part.arguments);
-        }
-
-        case "tool_result": {
-          return result(spoken(part.content));
-        }
-
-        default: {
-          return "";
-        }
-      }
-    })
-    .join("\n");
-};
-
-const codexSaid = (payload: NonNullable<Entry["payload"]>): Said | null => {
-  const { type, role } = payload;
-
-  if (type === "message" && (role === "user" || role === "assistant")) {
-    return { role: role === "user" ? "user" : "agent", text: spoken(payload.content) };
-  }
-
-  if (type === "reasoning") {
-    return { role: "agent", text: spoken(payload.summary) };
-  }
-
-  if (type === "function_call" || type === "custom_tool_call") {
-    return { role: "agent", text: call(payload.name, payload.arguments ?? payload.input) };
-  }
-
-  if (type === "function_call_output" || type === "custom_tool_call_output") {
-    return { role: "tool", text: result(leaves(payload.output)) };
-  }
-
-  return null;
-};
-
-const roles = new Map<string | undefined, Role>([
-  ["user", "user"],
-  ["assistant", "agent"],
-  ["toolResult", "tool"],
-]);
-
-const said = (entry: Entry): Said | null => {
-  if (entry.type === "response_item" && entry.payload !== undefined) {
-    return codexSaid(entry.payload);
-  }
-
-  const role = roles.get(entry.message?.role);
-  const content = entry.message?.content;
-
-  if (role === undefined || entry.isMeta === true) {
-    return null;
-  }
-
-  if (role === "tool") {
-    return { role, text: result(spoken(content)) };
-  }
-
-  const returned = isParts(content) && content.some((part) => part.type === "tool_result");
-
-  return { role: returned ? "tool" : role, text: `${spoken(content)}\n${done(content)}` };
-};
-
-const parse = (line: string): Entry | null => {
-  try {
-    // SAFETY: every field of Entry is optional, and said() allows for a line that lacks any of them.
-    return JSON.parse(line) as Entry;
-  } catch {
-    return null;
-  }
-};
-
-const claudeDirs = (home: string): readonly string[] => {
-  const many = process.env["CLAUDE_CONFIG_DIRS"]
-    ?.split(path.delimiter)
-    .map((dir) => dir.trim())
-    .filter((dir) => dir !== "");
-
-  if (many !== undefined && many.length > 0) {
-    return [...new Set(many)];
-  }
-
-  return [process.env["CLAUDE_CONFIG_DIR"] ?? `${home}/.claude`];
-};
-
-const shelves = () => {
-  const home = homedir();
-  const codex = process.env["CODEX_HOME"] ?? `${home}/.codex`;
-
-  return [
-    ...claudeDirs(home).map((dir) => ({ agent: "claude", dir: `${dir}/projects` })),
-    { agent: "codex", dir: `${codex}/sessions` },
-    { agent: "codex", dir: `${codex}/archived_sessions` },
-    { agent: "pi", dir: `${process.env["PI_CODING_AGENT_DIR"] ?? `${home}/.pi/agent`}/sessions` },
-  ];
-};
-
-const uuid = /[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}/gu;
-
-const sessionOf = (file: string): string =>
-  file.match(uuid)?.at(-1) ?? path.basename(file, ".jsonl");
-
-const VERSION = 2;
+const VERSION = 7;
 
 const schema = `
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
   CREATE TABLE IF NOT EXISTS files (
-    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, agent TEXT NOT NULL, session TEXT NOT NULL,
-    cwd TEXT, read INTEGER NOT NULL, lines INTEGER NOT NULL
+    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, agent TEXT NOT NULL, session TEXT NOT NULL, copy TEXT NOT NULL,
+    project TEXT, inode INTEGER, mtime REAL, read INTEGER NOT NULL, lines INTEGER NOT NULL, boundary TEXT
   );
+  CREATE INDEX IF NOT EXISTS files_session ON files (session);
+  CREATE VIEW IF NOT EXISTS sessions AS
+    SELECT *, CASE WHEN EXISTS (
+      SELECT 1 FROM files other WHERE other.session = files.session AND other.id != files.id
+    ) THEN session || '#' || copy ELSE session END AS handle FROM files;
   CREATE TABLE IF NOT EXISTS lines (
     id INTEGER PRIMARY KEY, file INTEGER NOT NULL, line INTEGER NOT NULL, start INTEGER NOT NULL,
-    bytes INTEGER NOT NULL, ts TEXT, role TEXT NOT NULL
+    bytes INTEGER NOT NULL, ts TEXT, speaker TEXT NOT NULL, fingerprint TEXT NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS lines_file ON lines (file);
+  CREATE INDEX IF NOT EXISTS lines_file ON lines (file, line);
   CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(
     text, content = '', contentless_delete = 1, tokenize = 'porter unicode61'
   );
   PRAGMA user_version = ${VERSION};
 `;
 
-interface Held {
-  readonly id: number;
-  readonly read: number;
-  readonly lines: number;
-  readonly cwd: string | null;
-}
+type Held = Readonly<{
+  id: number;
+  read: number;
+  inode: number;
+  mtime: number;
+  lines: number;
+  boundary: string;
+  project: string | null;
+}>;
 
 type Line = Readonly<{
   id: number;
   line: number;
   start: number;
   bytes: number;
+  fingerprint: string;
   ts: string | null;
-  role: Role;
+  speaker: Speaker;
 }>;
 
 const writer = (db: Database) => {
-  const held = db.query<Held, { path: string }>(
-    "SELECT id, read, lines, cwd FROM files WHERE path = $path",
+  const held = db.query<Held & { session: string }, { path: string }>(
+    "SELECT id, session, inode, mtime, read, lines, project, boundary FROM files WHERE path = $path",
   );
 
-  const add = db.query<{ id: number }, { path: string; agent: string; session: string }>(
-    "INSERT INTO files (path, agent, session, read, lines) VALUES ($path, $agent, $session, 0, 0) RETURNING id",
+  const add = db.query<
+    { id: number },
+    { path: string; agent: string; session: string; copy: string }
+  >(
+    "INSERT INTO files (path, agent, session, copy, read, lines) VALUES ($path, $agent, $session, $copy, 0, 0) RETURNING id",
   );
 
   const line = db.query<{ id: number }, Line>(
-    "INSERT INTO lines (file, line, start, bytes, ts, role) VALUES ($id, $line, $start, $bytes, $ts, $role) RETURNING id",
+    "INSERT INTO lines (file, line, start, bytes, ts, speaker, fingerprint) VALUES ($id, $line, $start, $bytes, $ts, $speaker, $fingerprint) RETURNING id",
   );
 
   const word = db.query("INSERT INTO words (rowid, text) VALUES ($rowid, $text)");
 
-  const mark = db.query("UPDATE files SET read = $read, lines = $lines, cwd = $cwd WHERE id = $id");
+  const mark = db.query<never, Held>(
+    "UPDATE files SET read = $read, lines = $lines, project = $project, inode = $inode, mtime = $mtime, boundary = $boundary WHERE id = $id",
+  );
 
   const forget = db.query(
     "DELETE FROM words WHERE rowid IN (SELECT id FROM lines WHERE file = $id)",
@@ -297,8 +122,13 @@ const writer = (db: Database) => {
 
   return {
     held: (file: string) => held.get({ path: file }),
-    add: (file: string, agent: string) =>
-      add.get({ path: file, agent, session: sessionOf(file) })?.id ?? 0,
+    add: (file: string, agent: string, session: string) =>
+      add.get({
+        path: file,
+        agent,
+        session,
+        copy: Bun.hash(file).toString(16),
+      })?.id ?? 0,
     line: (row: Line, text: string) => {
       const id = line.get(row)?.id;
 
@@ -306,12 +136,7 @@ const writer = (db: Database) => {
         word.run({ rowid: id, text });
       }
     },
-    mark: (id: number, read: number, lines: number, cwd: string | null) =>
-      mark.run({ id, read, lines, cwd }),
-    clear: (id: number) => {
-      forget.run({ id });
-      drop.run({ id });
-    },
+    mark: (row: Held) => mark.run(row),
     remove: (id: number) => {
       forget.run({ id });
       drop.run({ id });
@@ -322,56 +147,77 @@ const writer = (db: Database) => {
 
 const NEWLINE = 10;
 
+const boundary = async (file: string, read: number) => {
+  const source = Bun.file(file);
+  const edge = 4096;
+  const start = Math.min(read, edge);
+  const head = await source.slice(0, start).bytes();
+  const tail = await source.slice(Math.max(start, read - edge), read).bytes();
+
+  return `${Bun.hash(head)}:${Bun.hash(tail)}`;
+};
+
 const indexFile = async (
   db: Database,
   write: ReturnType<typeof writer>,
-  agent: string,
+  provider: TranscriptProvider,
   file: string,
+  force: boolean,
 ) => {
-  const { size } = statSync(file);
+  const { size, ino: inode, mtimeMs: mtime } = statSync(file);
+  const session = `session:${provider.name}:${provider.id?.(file) ?? sessionOf(file)}`;
   const held = write.held(file);
 
-  if (held?.read === size) {
+  const same = !force && held?.session === session && held.inode === inode;
+
+  if (same && held.read === size && held.mtime === mtime) {
     return;
   }
 
+  const kept =
+    same && held.read < size && held.boundary === (await boundary(file, held.read)) ? held : null;
+
   db.run("BEGIN");
 
-  const kept = held !== null && held.read < size ? held : null;
-
   if (held !== null && kept === null) {
-    write.clear(held.id);
+    write.remove(held.id);
   }
 
-  const id = held?.id ?? write.add(file, agent);
-  let read = kept?.read ?? 0;
-  let lines = kept?.lines ?? 0;
-  let cwd = kept?.cwd ?? null;
+  const id = kept?.id ?? write.add(file, provider.name, session);
+  let { read, lines, project } = kept ?? { read: 0, lines: 0, project: null };
   let pending = new Uint8Array(0);
   const decoder = new TextDecoder();
-  const taken = new Set<number | bigint>();
+  let last: number | bigint | undefined;
 
   const take = (bytes: Uint8Array, begin: number, end: number) => {
     lines += 1;
-    const entry = parse(decoder.decode(bytes.subarray(begin, end)));
-    cwd ??= entry?.cwd ?? entry?.payload?.cwd ?? null;
-    const words = entry === null ? null : said(entry);
+    const entry = transcriptLine(provider, decoder.decode(bytes.subarray(begin, end)));
 
-    const key = Bun.hash(words?.text ?? "");
+    if (entry === null) {
+      return;
+    }
 
-    if (words !== null && words.text.trim() !== "" && !taken.has(key)) {
-      taken.add(key);
-      write.line(
-        {
-          id,
-          line: lines,
-          start: read + begin,
-          bytes: end - begin,
-          ts: entry?.timestamp ?? null,
-          role: words.role,
-        },
-        words.text,
-      );
+    project ??= entry.project;
+
+    for (const { speaker, text } of entry.messages) {
+      const key = Bun.hash(speaker + text);
+
+      if (key !== last) {
+        write.line(
+          {
+            id,
+            line: lines,
+            start: read + begin,
+            bytes: end - begin,
+            ts: entry.at,
+            speaker,
+            fingerprint: key.toString(16),
+          },
+          text,
+        );
+      }
+
+      last = key;
     }
   };
 
@@ -391,7 +237,7 @@ const indexFile = async (
       pending = bytes.slice(begin);
     }
 
-    write.mark(id, read, lines, cwd);
+    write.mark({ id, read, lines, project, inode, mtime, boundary: await boundary(file, read) });
     db.run("COMMIT");
   } catch (error) {
     db.run("ROLLBACK");
@@ -420,36 +266,36 @@ const connect = (file: string) => {
   return db;
 };
 
-export const refresh = async (file: string): Promise<boolean> =>
-  (await locked(`${file}.lock`, async () => {
-    const db = connect(file);
-    const write = writer(db);
-    const seen = new Set<string>();
+const refresh = async ({ file, providers }: SessionIndex, stale?: string) => {
+  using db = connect(file);
+  const write = writer(db);
+  const seen = new Set<string>();
 
-    for (const { agent, dir } of shelves()) {
+  for (const provider of providers.values()) {
+    for (const { dir, pattern = "**/*.jsonl" } of provider.files()) {
       const found = await Array.fromAsync(
-        new Bun.Glob("**/*.jsonl").scan({ cwd: dir, absolute: true }),
+        new Bun.Glob(pattern).scan({ cwd: dir, absolute: true, dot: pattern.startsWith(".") }),
       ).catch(() => []);
 
       for (const transcript of found) {
-        seen.add(transcript);
-        await indexFile(db, write, agent, transcript);
-      }
-    }
-
-    db.transaction(() => {
-      for (const { id, path: indexed } of db
-        .query<{ id: number; path: string }, []>("SELECT id, path FROM files")
-        .all()) {
-        if (!seen.has(indexed)) {
-          write.remove(id);
+        if (!seen.has(transcript)) {
+          seen.add(transcript);
+          await indexFile(db, write, provider, transcript, transcript === stale);
         }
       }
-    })();
-    db.close();
+    }
+  }
 
-    return true;
-  })) ?? false;
+  db.transaction(() => {
+    for (const { id, path: indexed } of db
+      .query<{ id: number; path: string }, []>("SELECT id, path FROM files")
+      .all()) {
+      if (!seen.has(indexed)) {
+        write.remove(id);
+      }
+    }
+  })();
+};
 
 const stopwords = new Set(
   "a an and are as at be been by did do does for from had has have how i in is it my of on or our that the this to was we were what when where which who why with you".split(
@@ -466,28 +312,22 @@ const wordsOf = (q: string): string[] => {
 
 const syntax = /["*^():]|\b(?:AND|OR|NOT|NEAR)\b/u;
 
-interface Match {
-  readonly agent: string;
-  readonly session: string;
-  readonly cwd: string | null;
+interface Match extends Omit<Pointer, "text"> {
   readonly path: string;
-  readonly line: number;
   readonly start: number;
   readonly bytes: number;
-  readonly ts: string | null;
-  readonly role: string;
+  readonly fingerprint: string;
 }
+
+const fields = `f.agent, f.handle AS id, f.project, f.path, l.line, l.start, l.bytes, l.ts AS at, l.speaker, l.fingerprint`;
+
+const speakerFilter =
+  "CASE WHEN $speaker IS NULL THEN l.speaker != 'tool_call' ELSE l.speaker = $speaker END";
 
 const AROUND = 240;
 
-const excerpt = async (match: Match, q: string): Promise<string> => {
-  const raw = await Bun.file(match.path)
-    .slice(match.start, match.start + match.bytes)
-    .text()
-    .catch(() => "");
-
-  const entry = parse(raw);
-  const text = (entry === null ? "" : (said(entry)?.text ?? "")).replaceAll(/\s+/gu, " ").trim();
+const excerpt = (raw: string, q: string) => {
+  const text = raw.replaceAll(/\s+/gu, " ").trim();
   const lower = text.toLowerCase();
 
   const hits = (q.toLowerCase().match(/[\p{L}\p{N}_]{3,}/gu) ?? [])
@@ -500,58 +340,124 @@ const excerpt = async (match: Match, q: string): Promise<string> => {
   return `${from > 0 ? "…" : ""}${text.slice(from, to)}${to < text.length ? "…" : ""}`;
 };
 
-const projectOf = (cwd: string | null): string | null => {
-  if (cwd === null) {
-    return null;
-  }
+class StaleHitError extends Error {
+  readonly file: string;
 
-  return cwd === homedir() ? "~" : path.basename(cwd);
-};
+  constructor(file: string) {
+    super("Session changed or is no longer available. Run a new session search.");
+    this.name = "StaleHitError";
+    this.file = file;
+  }
+}
+
+const selected = (provider: TranscriptProvider, source: string) =>
+  provider.files().some(({ dir, pattern = "**/*.jsonl" }) => {
+    const relative = path.relative(dir, source);
+
+    return !relative.startsWith(`..${path.sep}`) && new Bun.Glob(pattern).match(relative);
+  });
+
+const render = async (
+  { providers }: SessionIndex,
+  matches: readonly Match[],
+  query?: string,
+): Promise<Pointer[]> =>
+  await Promise.all(
+    matches.map(async ({ path: source, start, bytes, fingerprint, ...hit }) => {
+      const provider = providers.get(hit.agent);
+
+      if (provider === undefined || !selected(provider, source)) {
+        throw new StaleHitError(source);
+      }
+
+      const raw = await Bun.file(source)
+        .slice(start, start + bytes)
+        .text()
+        .catch(() => "");
+
+      const entry = transcriptLine(provider, raw);
+      const text = entry?.messages.find((m) => m.speaker === hit.speaker)?.text;
+
+      if (
+        text === undefined ||
+        entry?.at !== hit.at ||
+        Bun.hash(hit.speaker + text).toString(16) !== fingerprint
+      ) {
+        throw new StaleHitError(source);
+      }
+
+      const snippet =
+        query === undefined ? clip(text, 2000, " [truncated] ") : excerpt(text, query);
+
+      return { ...hit, text: snippet };
+    }),
+  );
 
 export interface RecallOptions {
+  readonly speaker?: Speaker | undefined;
+  readonly project?: string | undefined;
   readonly limit?: number | undefined;
   readonly since?: string | undefined;
   readonly until?: string | undefined;
 }
 
 const instant = (when: string | undefined): string | null =>
-  when === undefined
-    ? null
-    : new Date(/^\d{4}-\d{2}-\d{2}$/u.test(when) ? `${when}T00:00` : when).toISOString();
+  when === undefined ? null : new Date(when).toISOString();
 
-export const recall = async (
-  file: string,
+const search = async (
+  index: SessionIndex,
   q: string,
-  { limit = 10, since, until }: RecallOptions = {},
+  { limit = 10, since, until, speaker, project }: RecallOptions = {},
 ): Promise<Pointer[]> => {
-  await refresh(file);
-  const db = new Database(file, { readonly: true, strict: true });
+  using db = new Database(index.file, { readonly: true, strict: true });
 
   const query = db.query<
     Match,
-    { q: string; since: string | null; until: string | null; limit: number }
+    {
+      q: string;
+      speaker: Speaker | null;
+      project: string | null;
+      since: string | null;
+      until: string | null;
+    }
   >(`
-    SELECT f.agent, f.session, f.cwd, f.path, l.line, l.start, l.bytes, l.ts, l.role
-    FROM words JOIN lines l ON l.id = words.rowid JOIN files f ON f.id = l.file
+    SELECT ${fields}
+    FROM words JOIN lines l ON l.id = words.rowid JOIN sessions f ON f.id = l.file
     WHERE words MATCH $q AND ($since IS NULL OR l.ts >= $since) AND ($until IS NULL OR l.ts < $until)
-    ORDER BY rank LIMIT $limit
+    AND ($project IS NULL OR f.project = $project)
+    AND ${speakerFilter}
+    ORDER BY rank
   `);
 
-  const run = (match: string) =>
-    query.all({ q: match, since: instant(since), until: instant(until), limit: limit * 20 });
+  const run = (match: string, previous: readonly Match[] = []) => {
+    const sessions = new Map(previous.map((hit) => [hit.id, hit]));
 
-  const sessions = (matches: readonly Match[]) =>
-    [...Map.groupBy(matches, (m) => m.session).values()].flatMap(([first]) =>
-      first === undefined ? [] : [first],
-    );
+    const rows = query.iterate({
+      q: match,
+      speaker: speaker ?? null,
+      project: project ?? null,
+      since: instant(since),
+      until: instant(until),
+    });
+
+    for (const hit of rows) {
+      if (!sessions.has(hit.id)) {
+        sessions.set(hit.id, hit);
+      }
+
+      if (sessions.size === limit) {
+        break;
+      }
+    }
+
+    return [...sessions.values()];
+  };
 
   const plain = () => {
     const words = wordsOf(q);
-    const every = sessions(run(words.join(" ")));
+    const every = run(words.join(" "));
 
-    return every.length >= limit || words.length < 2
-      ? every
-      : sessions([...every, ...run(words.join(" OR "))]);
+    return every.length >= limit || words.length < 2 ? every : run(words.join(" OR "), every);
   };
 
   const best = (() => {
@@ -560,7 +466,7 @@ export const recall = async (
     }
 
     try {
-      return sessions(run(q));
+      return run(q);
     } catch (error) {
       if (error instanceof SQLiteError) {
         return plain();
@@ -568,20 +474,91 @@ export const recall = async (
 
       throw error;
     }
-  })().slice(0, limit);
+  })();
 
-  db.close();
+  return await render(index, best, q);
+};
 
-  return await Promise.all(
-    best.map(async (match) => ({
-      id: `session:${match.agent}:${match.session}`,
-      at: match.ts,
-      agent: match.agent,
-      role: match.role,
-      project: projectOf(match.cwd),
-      file: match.path,
-      line: match.line,
-      text: await excerpt(match, q),
-    })),
-  );
+const refreshedSearch = async (index: SessionIndex, q: string, options?: RecallOptions) => {
+  await refresh(index);
+
+  try {
+    return await search(index, q, options);
+  } catch (error) {
+    if (!(error instanceof StaleHitError)) {
+      throw error;
+    }
+
+    await refresh(index, error.file);
+
+    return await search(index, q, options);
+  }
+};
+
+export const recall = async (index: SessionIndex, q: string, options?: RecallOptions) => {
+  mkdirSync(path.dirname(index.file), { recursive: true });
+  const deadline = Date.now() + 60_000;
+
+  do {
+    const result = await locked(
+      `${index.file}.lock`,
+      async () => await refreshedSearch(index, q, options),
+    );
+
+    if (result !== null) {
+      return result;
+    }
+
+    await Bun.sleep(25);
+  } while (Date.now() < deadline);
+
+  throw new Error("Session index is still refreshing. Try again shortly.");
+};
+
+export const readSession = async (
+  index: SessionIndex,
+  session: string,
+  line: number,
+  speaker?: Speaker,
+): Promise<Pointer[]> => {
+  if (!existsSync(index.file)) {
+    throw new Error("No session index yet. Run a session search first.");
+  }
+
+  using db = new Database(index.file, { readonly: true, strict: true });
+
+  if (
+    db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version !== VERSION
+  ) {
+    throw new Error("Session index out of date. Run a session search first.");
+  }
+
+  const from = `SELECT ${fields} FROM sessions f JOIN lines l ON f.id = l.file
+    WHERE f.session IN ($session, $base) AND f.handle = $session`;
+
+  const key = { session, base: session.replace(/#[\da-f]+$/u, ""), line };
+
+  const anchor = db
+    .query<Match, typeof key & { speaker: Speaker | null }>(
+      `${from} AND l.line = $line AND ${speakerFilter}`,
+    )
+    .get({ ...key, speaker: speaker ?? null });
+
+  if (anchor === null) {
+    throw new Error(
+      "Session or line not found. Use a current session search ID and line. For calls, specify speaker tool_call.",
+    );
+  }
+
+  const prior = anchor.speaker === "tool_call" ? "<=" : "<";
+
+  const nearby = (before: boolean) =>
+    db
+      .query<Match, typeof key>(
+        `${from} AND l.line ${before ? prior : ">"} $line AND l.speaker != 'tool_call'
+      ORDER BY l.line ${before ? "DESC" : "ASC"} LIMIT 3`,
+      )
+      .all(key);
+
+  return await render(index, [...nearby(true).toReversed(), anchor, ...nearby(false)]);
 };
