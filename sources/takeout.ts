@@ -269,6 +269,8 @@ type Action =
   | "followed"
   | null;
 
+const subscription = /^Subscribed to (?<rest>.+)$/su;
+
 const rules: readonly (readonly [RegExp, Action] | readonly [RegExp, Action, "without link"])[] = [
   [/^Searched for (?<rest>.+)$/su, "searched"],
   [/^Searched with Google Lens$/u, null],
@@ -285,7 +287,7 @@ const rules: readonly (readonly [RegExp, Action] | readonly [RegExp, Action, "wi
   [/^Directions to (?<rest>.+)$/su, "navigated"],
   [/^Liked (?<rest>.+)$/su, "liked"],
   [/^Saved (?<rest>.+)$/su, "saved"],
-  [/^Subscribed to (?<rest>.+)$/su, "followed"],
+  [subscription, "followed"],
   [/^Joined YouTube Premium$/u, null],
   [/^Joined (?<rest>.+)$/su, "followed"],
   [/^Disliked /u, null],
@@ -426,8 +428,11 @@ const activityRows = function* activityRows(
   }
 };
 
-const myActivity = async function* myActivity(dir: string): AsyncGenerator<Row> {
+const myActivity = async function* myActivity(
+  dir: string,
+): AsyncGenerator<Row, ReadonlySet<string>> {
   const root = `${dir}/My Activity`;
+  const datedSubscriptions = new Set<string>();
 
   const files = existsSync(root)
     ? readdirSync(root)
@@ -441,9 +446,17 @@ const myActivity = async function* myActivity(dir: string): AsyncGenerator<Row> 
     const activity = await json<readonly Activity[]>(file);
 
     for (const [i, record] of activity.entries()) {
-      yield* activityRows(file, product, record, `record ${i + 1}`);
+      for (const row of activityRows(file, product, record, `record ${i + 1}`)) {
+        if (row.type === "event" && row.verb === "followed" && subscription.test(record.title)) {
+          datedSubscriptions.add(row.thing);
+        }
+
+        yield row;
+      }
     }
   }
+
+  return datedSubscriptions;
 };
 
 const csv = function* csv<Column extends string>(
@@ -608,7 +621,10 @@ const places = async function* places(dir: string): AsyncGenerator<Row> {
   }
 };
 
-const youtube = function* youtube(dir: string): Generator<Row> {
+const youtube = function* youtube(
+  dir: string,
+  datedSubscriptions: ReadonlySet<string>,
+): Generator<Row> {
   const root = `${dir}/YouTube and YouTube Music`;
 
   for (const [row] of csv(`${root}/subscriptions/subscriptions.csv`, [
@@ -622,7 +638,13 @@ const youtube = function* youtube(dir: string): Generator<Row> {
       url: row["Channel Url"],
     };
 
-    yield* recorded("followed", target, { title: row["Channel Title"] }, { ts: null });
+    const title = row["Channel Title"];
+
+    if (datedSubscriptions.has(target.id)) {
+      yield thing({ ...target, title });
+    } else {
+      yield* recorded("followed", target, { title }, { ts: null });
+    }
   }
 
   for (const file of listed(`${root}/playlists`, /-videos\.csv$/u)) {
@@ -719,9 +741,9 @@ export default defineSource({
   async *rows({ dir }) {
     const root = existsSync(`${dir}/Takeout`) ? `${dir}/Takeout` : dir;
 
-    yield* myActivity(root);
+    const datedSubscriptions = yield* myActivity(root);
     yield* savedLists(root);
     yield* places(root);
-    yield* youtube(root);
+    yield* youtube(root, datedSubscriptions);
   },
 });

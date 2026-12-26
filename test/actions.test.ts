@@ -151,6 +151,32 @@ test("an incremental X bookmark update retains previously observed folders", asy
   ]);
 });
 
+test("Takeout omits the undated follow when the same export dates the subscription", async () => {
+  const channel = "https://www.youtube.com/channel/UC1";
+  const membership = "https://www.youtube.com/channel/UC2";
+
+  const store = await archive([takeout], {
+    "takeout/My Activity/YouTube/MyActivity.json": JSON.stringify([
+      { title: "Subscribed to Cedar", titleUrl: channel, time: second },
+      { title: "Subscribed to Pine", titleUrl: channel, time: first },
+      { title: "Joined Birch", titleUrl: membership, time: created },
+    ]),
+    "takeout/YouTube and YouTube Music/subscriptions/subscriptions.csv": [
+      "Channel Id,Channel Url,Channel Title",
+      `UC1,${channel},Juniper`,
+      `UC2,${membership},Birch`,
+    ].join("\n"),
+  });
+
+  expect(store.timeline({ verb: "followed" })).toMatchObject([
+    { thing_id: "yt:channel:UC1", at: second, title: "Cedar" },
+    { thing_id: "yt:channel:UC1", at: first, title: "Pine" },
+    { thing_id: "yt:channel:UC2", at: created, title: "Birch" },
+    { thing_id: "yt:channel:UC2", at: null, title: "Birch" },
+  ]);
+  expect(store.show("yt:channel:UC1")).toMatchObject({ thing: { title: "Juniper" } });
+});
+
 const playlist = (ts: string) => `Video ID,Playlist Video Creation Timestamp\nabc,${ts}\n`;
 
 test("two Takeout playlists keep their own dates across repeated exports", async () => {
