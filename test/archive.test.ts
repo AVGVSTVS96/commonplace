@@ -598,11 +598,58 @@ test("search filters by kind, verb, source, collection, and dates, and stats lis
   ]);
 });
 
-test("an empty or corrupt sync lock file is replaced instead of blocking forever", async () => {
+test("old PID files cannot block a writer even if the PID was reused", async () => {
   const lock = `${scratch()}/sync.lock`;
-  writeFileSync(lock, "");
-  expect(await locked(lock, async () => await Promise.resolve("ok"))).toBe("ok");
 
-  writeFileSync(lock, "not-a-pid");
+  for (const marker of ["", "not-a-pid", String(process.pid)]) {
+    writeFileSync(lock, marker);
+    expect(await locked(lock, async () => await Promise.resolve("ok"))).toBe("ok");
+  }
+});
+
+test("only one writer enters after a crash and the lock survives release", async () => {
+  const lock = `${scratch()}/sync.lock`;
+
+  const code = `
+    import { locked } from "./src/sync.ts";
+    const result = await locked(process.env.LOCK, async () => {
+      console.log("held");
+      return await Bun.stdin.text();
+    });
+    if (result === null) console.log("busy");
+  `;
+
+  const compete = async () => {
+    const writers = Array.from({ length: 3 }, () =>
+      Bun.spawn([process.execPath, "-e", code], {
+        cwd: `${import.meta.dir}/..`,
+        env: { ...process.env, LOCK: lock },
+        stdin: "pipe",
+      }),
+    );
+
+    try {
+      const states = await Promise.all(
+        writers.map(async (writer) => {
+          const { value } = await writer.stdout.getReader().read();
+
+          return new TextDecoder().decode(value).trim();
+        }),
+      );
+
+      expect(states.toSorted()).toEqual(["busy", "busy", "held"]);
+    } finally {
+      for (const writer of writers) {
+        writer.kill("SIGKILL");
+      }
+
+      await Promise.all(writers.map(async (writer) => await writer.exited));
+    }
+  };
+
+  await compete();
+  const inode = statSync(`${lock}.sqlite`).ino;
+  await compete();
   expect(await locked(lock, async () => await Promise.resolve("ok"))).toBe("ok");
+  expect(statSync(`${lock}.sqlite`).ino).toBe(inode);
 });

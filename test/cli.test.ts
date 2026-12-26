@@ -16,6 +16,7 @@ import { build, paths } from "../src/build.ts";
 import type { Args } from "../src/commands.ts";
 import { event, link, thing } from "../src/schema.ts";
 import { defineSource } from "../src/source.ts";
+import { withArchiveLock } from "../src/sync.ts";
 
 const root = `${import.meta.dir}/..`;
 
@@ -343,17 +344,18 @@ test.each(["", "sessions: []"])(
   },
 );
 
-test("manual build and sync respect the same archive writer lock", () => {
+test("manual build and sync respect the same archive writer lock", async () => {
   const { data, run } = fixture();
-  mkdirSync(data);
-  writeFileSync(`${data}/sync.lock`, String(process.pid));
 
-  const buildResult = run("build");
-  expect(buildResult.code).toBe(1);
-  expect(buildResult.error).toContain("running");
-  const syncResult = run("sync");
-  expect(syncResult.code).toBe(0);
-  expect(syncResult.error).toContain("running");
+  const results = await withArchiveLock(
+    data,
+    async () => await Promise.resolve({ build: run("build"), sync: run("sync") }),
+  );
+
+  expect(results?.build.code).toBe(1);
+  expect(results?.build.error).toContain("running");
+  expect(results?.sync.code).toBe(0);
+  expect(results?.sync.error).toContain("running");
   expect(existsSync(paths(data).db)).toBe(false);
 });
 

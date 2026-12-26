@@ -14,6 +14,7 @@ import path from "node:path";
 
 import type { RecallOptions } from "../src/recall.ts";
 import { recall, readSession, sessionIndex } from "../src/recall.ts";
+import { locked } from "../src/sync.ts";
 import {
   claude as claudeProvider,
   codex as codexProvider,
@@ -429,15 +430,14 @@ test("reads share an index during refresh and reject changed or missing context"
   const tail = says("assistant", "unchanged");
   write(file, [says("user", "redwood"), tail]);
   expect(await found("redwood")).toEqual([id]);
-  writeFileSync(`${index.file}.lock`, String(process.pid));
 
-  try {
-    const reads = await Promise.all([readSession(index, id, 1), readSession(index, id, 2)]);
-    expect(reads[0]).toEqual(reads[1]);
-    expect(reads[0]?.map((r) => r.text)).toEqual(["redwood", "unchanged"]);
-  } finally {
-    rmSync(`${index.file}.lock`, { force: true });
-  }
+  const reads = await locked(
+    `${index.file}.lock`,
+    async () => await Promise.all([readSession(index, id, 1), readSession(index, id, 2)]),
+  );
+
+  expect(reads?.[0]).toEqual(reads?.[1]);
+  expect(reads?.[0].map((r) => r.text)).toEqual(["redwood", "unchanged"]);
 
   write(file, [says("user", "cypress"), tail, says("user", "extra")]);
   expect(readSession(index, id, 1)).rejects.toThrow("search");

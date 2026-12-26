@@ -179,7 +179,7 @@ Run `commonplace sessions search "signing error" --json`. Pass a result’s ID a
 
 `commonplace build` replays snapshots into `data/commonplace.db` using Bun’s built-in SQLite. Sync rebuilds on snapshot, config and source changes. Run `build` explicitly for changes to external inputs like environment variables.
 
-Keep `data/` on a filesystem that supports hard links. Commonplace uses them to let only one process update each index at a time.
+SQLite uses a separate `*.lock.sqlite` file for each index so only one process can update it at a time. Keep these files even when empty. A crash releases the lock automatically.
 
 - **Things**, like pages or conversations, merge by ID. For each field, earlier sources win. Within a source the newest non-null value wins.
 - **Events** record actions. Two apps can each record a save. Unknown dates stay unknown.
@@ -189,7 +189,7 @@ Try `commonplace search cardamom --verb saved` or `commonplace timeline --source
 
 ## Upgrade an existing archive
 
-**Keep your entire `commonplace.config.ts`.** Even a clean merge can replace your sources with the new export-only defaults. Sync pauses before fetching or replacing an old index until you run `build` once. Stop MCP and commit your local changes privately first.
+**Keep your entire `commonplace.config.ts`.** Even a clean merge can replace your sources with the new export-only defaults. Sync pauses before fetching or replacing an old index until you run `build` once. Stop MCP and let any builds, syncs and session searches finish first. Older versions use different locks. Commit your local changes privately before merging.
 
 ```sh
 git fetch upstream

@@ -1,10 +1,9 @@
+import { Database, SQLiteError } from "bun:sqlite";
 import {
   chmodSync,
   existsSync,
-  linkSync,
   mkdirSync,
   readdirSync,
-  readFileSync,
   renameSync,
   rmSync,
   statSync,
@@ -39,65 +38,20 @@ const today = (): string => new Date().toLocaleDateString("sv");
 
 const days = (from: string, to: string): number => (Date.parse(to) - Date.parse(from)) / 86_400_000;
 
-const alive = (pid: number): boolean => {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
+export const locked = async <T>(lock: string, work: () => Promise<T>): Promise<T | null> => {
+  using db = new Database(`${lock}.sqlite`, { create: true });
 
   try {
-    process.kill(pid, 0);
-
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-const claim = (lock: string) => {
-  const candidate = `${lock}.${crypto.randomUUID()}`;
-  writeFileSync(candidate, String(process.pid), { flag: "wx" });
-
-  try {
-    linkSync(candidate, lock);
-
-    return true;
+    db.run("BEGIN IMMEDIATE");
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "EEXIST") {
-      return false;
+    if (error instanceof SQLiteError && error.code === "SQLITE_BUSY") {
+      return null;
     }
 
     throw error;
-  } finally {
-    rmSync(candidate, { force: true });
-  }
-};
-
-export const locked = async <T>(lock: string, work: () => Promise<T>): Promise<T | null> => {
-  if (!claim(lock)) {
-    try {
-      if (alive(Number(readFileSync(lock, "utf-8")))) {
-        return null;
-      }
-    } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-        return null;
-      }
-
-      throw error;
-    }
-
-    rmSync(lock, { force: true });
-
-    if (!claim(lock)) {
-      return null;
-    }
   }
 
-  try {
-    return await work();
-  } finally {
-    rmSync(lock, { force: true });
-  }
+  return await work();
 };
 
 const readOnly = (dir: string): void => {
