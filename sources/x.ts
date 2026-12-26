@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 
 import { event, iso, link, thing, urlRef } from "../src/schema.ts";
 import type { Json, Row } from "../src/schema.ts";
@@ -348,7 +348,7 @@ export const x = ({ session = "x" }: XOptions = {}) => {
   return defineSource({
     name: "x",
 
-    fetch: async ({ dir, since, state }) => {
+    fetch: async ({ dir, previousDir }) => {
       if (Bun.which("agent-browser") === null) {
         throw new Error("x: needs agent-browser (npm i -g agent-browser && agent-browser install)");
       }
@@ -437,10 +437,8 @@ export const x = ({ session = "x" }: XOptions = {}) => {
           return body;
         };
 
-        const heads = `${state}/heads.json`;
-
-        const known: Heads =
-          since !== null && existsSync(heads) ? parsed<Heads>(readFileSync(heads, "utf-8")) : {};
+        const heads = previousDir === undefined ? null : `${previousDir}/heads.json`;
+        const known = heads !== null && existsSync(heads) ? await json<Heads>(heads) : {};
 
         const next: Heads = {};
 
@@ -513,8 +511,7 @@ export const x = ({ session = "x" }: XOptions = {}) => {
         });
         await save("replies", "UserRepliesTimeline", { ...profile, withCommunity: true });
 
-        mkdirSync(state, { recursive: true });
-        writeFileSync(heads, JSON.stringify(next));
+        writeFileSync(`${dir}/heads.json`, JSON.stringify(next));
       } finally {
         agentBrowser([...signedIn, "close"], env);
       }

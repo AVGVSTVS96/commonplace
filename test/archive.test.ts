@@ -402,13 +402,17 @@ test("sync publishes read-only snapshots once a day and reports a failed first f
   store.close();
 });
 
-test("stats notice fetch failures without a rebuild and clear them after recovery", async () => {
+test("a failed fetch keeps the last published cursor and reports failure until recovery", async () => {
   const data = scratch();
   let offline = true;
+  const cursors: string[] = [];
 
   const notes = defineSource({
     ...fromFile("notes"),
-    fetch: async ({ dir }) => {
+    fetch: async ({ dir, previousDir }) => {
+      cursors.push(await Bun.file(`${previousDir}/cursor`).text());
+      await Bun.write(`${dir}/cursor`, "new");
+
       if (offline) {
         throw new Error("private provider details");
       }
@@ -419,6 +423,7 @@ test("stats notice fetch failures without a rebuild and clear them after recover
 
   const sources = defineConfig({ sources: [notes, fromFile("unused-export")] });
   snapshot(data, "notes", "2001-01-01", [thing({ id: "note:1", kind: "note" })]);
+  await Bun.write(`${paths(data).raw}/notes/2001-01-01/cursor`, "old");
   await build(sources, data);
   const store = open(paths(data).db, sources);
   expect(store.stats().sources).toMatchObject([{ source: "notes", fetch_failed_at: null }]);
@@ -433,6 +438,7 @@ test("stats notice fetch failures without a rebuild and clear them after recover
 
   offline = false;
   await sync(sources, data, () => {});
+  expect(cursors).toEqual(["old", "old"]);
   const recovered = open(paths(data).db, sources);
   expect(recovered.stats().sources).toMatchObject([
     { source: "notes", snapshots: 2, failed: 0, fetch_failed_at: null },

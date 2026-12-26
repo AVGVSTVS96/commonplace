@@ -126,7 +126,15 @@ export const sync = async (
       log(`fetch ${source.name}`);
 
       try {
-        await within(limit, source.fetch({ dir: partial, since: previous?.date ?? null, state }));
+        await within(
+          limit,
+          source.fetch({
+            dir: partial,
+            since: previous?.date ?? null,
+            previousDir: previous?.dir,
+            state,
+          }),
+        );
         readOnly(partial);
         renameSync(partial, final);
       } catch (error) {

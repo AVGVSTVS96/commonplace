@@ -113,7 +113,7 @@ Add `mail({ host: "imap.example.org", user: "you@example.org" })` with your own 
 
 ### X
 
-Sign in with [agent-browser](https://github.com/vercel-labs/agent-browser), close the window and add `x()`. Changes to X’s web interface can break this source.
+Sign in with [agent-browser](https://github.com/vercel-labs/agent-browser), close the window and add `x()`. Changes to X’s web interface can break this source. The first sync after upgrading from a version that kept `heads.json` outside the snapshot may fetch older pages again. Subsequent syncs resume from the last published snapshot.
 
 ```sh
 npm install -g agent-browser

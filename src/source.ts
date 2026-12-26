@@ -11,6 +11,7 @@ export interface Snapshot {
 export interface FetchContext {
   readonly dir: string;
   readonly since: string | null;
+  readonly previousDir?: string | undefined;
   readonly state: string;
 }
 

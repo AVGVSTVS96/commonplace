@@ -20,7 +20,7 @@ For [session search](../../README.md#search-past-agent-sessions), add only the r
 Create `sources/<name>.ts` with [defineSource](../../src/source.ts) and a unique, stable name. See the [Raindrop reader](../../sources/raindrop.ts) and [sample CSV](../../examples/raw/raindrop/2026-08-15/bookmarks.csv).
 
 - Omit `fetch` for exports. Otherwise `fetch({ dir, since, state })` writes original records to `dir`. Check responses and throw on failure. Exclude data here if it must stay off disk.
-- `since` is the previous snapshot’s date or null. Allow overlap. Advance cursors under `state` only after successful reads and writes. Fetches have a 30-minute budget. The default is daily. Use `every: 7` for weekly snapshots or `every: 0.125` for three hours.
+- `since` is the previous snapshot’s date or null. Read a cursor from `previousDir` when available and write its successor into `dir` alongside the records. A failed fetch then leaves the previous cursor intact. Fetches have a 30-minute budget. The default is daily. Use `every: 7` for weekly snapshots or `every: 0.125` for three hours.
 - `rows({ dir })` yields [schema rows](../../src/schema.ts) from that snapshot alone. Use `json`, `jsonl`, `lines` or `csv`. Keep the network and clock out of replay. Report malformed data with file and row.
 
 ### Match records across sources
