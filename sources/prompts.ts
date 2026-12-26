@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
+import { claudeProjects, codexSessions, piSessions, userText } from "../src/agent-logs.ts";
 import { event, iso, thing } from "../src/schema.ts";
 import type { Extra } from "../src/schema.ts";
 import { defineSource, jsonl, lines, writeJsonl } from "../src/source.ts";
@@ -98,20 +99,22 @@ const isSubagent = (origin: unknown): origin is { readonly subagent: unknown } =
 const isParts = (content: Content | undefined): content is readonly Part[] =>
   Array.isArray(content);
 
-const textOf = (content: Content | undefined, types: readonly string[]): string | null => {
+const textOf = (content: Content | undefined, types: readonly string[]): string => {
   if (!isParts(content)) {
-    return content ?? null;
+    return userText(content ?? "");
   }
 
   if (content.some((part) => part.type === "tool_result")) {
-    return null;
+    return "";
   }
 
-  return content
+  const text = content
     .flatMap((part) =>
       types.includes(part.type ?? "") && part.text !== undefined ? [part.text] : [],
     )
     .join("\n");
+
+  return userText(text);
 };
 
 const parse = (line: string): Entry | null => {
@@ -163,7 +166,7 @@ const channelMessages = (text: string) =>
     : null;
 
 const claudeTurn = (entry: Entry, file: string): Omit<Prompt, "model">[] => {
-  const raw = entry.type === "user" ? textOf(entry.message?.content, ["text"])?.trim() : undefined;
+  const raw = entry.type === "user" ? textOf(entry.message?.content, ["text"]) : "";
 
   const origin = entry.origin?.kind;
   const ts = entry.timestamp;
@@ -173,8 +176,7 @@ const claudeTurn = (entry: Entry, file: string): Omit<Prompt, "model">[] => {
     (origin === undefined ? entry.entrypoint !== "sdk-cli" : origin === "human");
 
   if (
-    raw === undefined ||
-    raw === null ||
+    raw === "" ||
     ts === undefined ||
     !(origin === undefined || origin === "channel" || typedHere)
   ) {
@@ -200,30 +202,11 @@ const claudeTurn = (entry: Entry, file: string): Omit<Prompt, "model">[] => {
   );
 };
 
-const claudeConfigDirs = (extra?: readonly string[]): readonly string[] => {
-  if (extra !== undefined && extra.length > 0) {
-    return [...new Set(extra)];
-  }
-
-  const many = process.env["CLAUDE_CONFIG_DIRS"]
-    ?.split(path.delimiter)
-    .map((dir) => dir.trim())
-    .filter((dir) => dir !== "");
-
-  if (many !== undefined && many.length > 0) {
-    return [...new Set(many)];
-  }
-
-  return [process.env["CLAUDE_CONFIG_DIR"] ?? `${homedir()}/.claude`];
-};
-
 const claude = async function* claude(
   since: string | null,
   dirs?: readonly string[],
 ): AsyncGenerator<Prompt> {
-  for (const base of claudeConfigDirs(dirs)) {
-    const dir = `${base}/projects`;
-
+  for (const dir of claudeProjects(dirs)) {
     for (const file of await touched(dir, "*/*.jsonl", since)) {
       const pending: Omit<Prompt, "model">[] = [];
       let model: string | null = null;
@@ -255,14 +238,11 @@ const claude = async function* claude(
 };
 
 const codex = async function* codex(since: string | null): AsyncGenerator<Prompt> {
-  const home = process.env["CODEX_HOME"] ?? `${homedir()}/.codex`;
+  const files = await Promise.all(
+    codexSessions().map(async (dir) => await touched(dir, "**/*.jsonl", since)),
+  );
 
-  const files = [
-    ...(await touched(`${home}/sessions`, "**/*.jsonl", since)),
-    ...(await touched(`${home}/archived_sessions`, "**/*.jsonl", since)),
-  ];
-
-  for (const file of files) {
+  for (const file of files.flat()) {
     const entries = await Array.fromAsync(lines(file), parse);
     const meta = entries.find((e) => e?.type === "session_meta")?.payload;
     const origin = meta?.source ?? meta?.thread_source;
@@ -296,9 +276,7 @@ const codex = async function* codex(since: string | null): AsyncGenerator<Prompt
           );
 
     for (const { i, ts, text } of turns) {
-      const trimmed = text?.trim() ?? "";
-
-      if (ts !== undefined && typed(trimmed)) {
+      if (ts !== undefined && typed(text)) {
         const cwd = meta.cwd ?? null;
 
         yield {
@@ -308,7 +286,7 @@ const codex = async function* codex(since: string | null): AsyncGenerator<Prompt
           cwd,
           project: projectOf(cwd),
           model: modelAfter(i),
-          text: trimmed,
+          text,
           channel: null,
         };
       }
@@ -317,9 +295,7 @@ const codex = async function* codex(since: string | null): AsyncGenerator<Prompt
 };
 
 const pi = async function* pi(since: string | null): AsyncGenerator<Prompt> {
-  const home = process.env["PI_CODING_AGENT_DIR"] ?? `${homedir()}/.pi/agent`;
-
-  for (const file of await touched(`${home}/sessions`, "*/*.jsonl", since)) {
+  for (const file of await touched(piSessions(), "*/*.jsonl", since)) {
     const entries = await Array.fromAsync(lines(file), parse);
     const session = entries.find((e) => e?.type === "session");
 
@@ -330,7 +306,7 @@ const pi = async function* pi(since: string | null): AsyncGenerator<Prompt> {
     for (const [i, e] of entries.entries()) {
       const text =
         e?.type === "message" && e.message?.role === "user"
-          ? (textOf(e.message.content, ["text"])?.trim() ?? "")
+          ? textOf(e.message.content, ["text"])
           : "";
 
       if (
@@ -454,6 +430,12 @@ export const prompts = ({ ssh, claudeDirs }: PromptsOptions = {}) =>
       const seen = new Set<string>();
 
       for await (const line of jsonl<Legacy>(`${dir}/prompts.jsonl`)) {
+        const text = userText(line.text);
+
+        if (text === "") {
+          continue;
+        }
+
         const agent =
           line.source ?? (line.agent === "claude-code" ? "claude" : (line.agent ?? "claude"));
 
@@ -484,7 +466,7 @@ export const prompts = ({ ssh, claudeDirs }: PromptsOptions = {}) =>
           verb: "prompted",
           thing: id,
           ts: iso(line.ts),
-          text: line.text.trim(),
+          text,
           extra,
         });
       }

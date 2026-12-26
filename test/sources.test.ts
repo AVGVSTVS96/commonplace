@@ -13,10 +13,12 @@ import raindrop from "../sources/raindrop.ts";
 import takeout from "../sources/takeout.ts";
 import xArchive, { postedAt } from "../sources/x-archive.ts";
 import { x } from "../sources/x.ts";
-import { build } from "../src/build.ts";
+import { build, paths } from "../src/build.ts";
 import { defineConfig } from "../src/config.ts";
 import type { Extra, Json, Row } from "../src/schema.ts";
 import type { Source } from "../src/source.ts";
+import { open } from "../src/store.ts";
+import { claude, transcriptLine } from "../src/transcripts.ts";
 
 const folder = (files: Record<string, string>): string => {
   const dir = mkdtempSync(`${tmpdir()}/commonplace-source-`);
@@ -378,20 +380,29 @@ test("imessage: a whole chat.db snapshot gives every chat and message, and drop 
   ]);
 });
 
-const user = (fields: Readonly<Record<string, Json>>, text: string) =>
+const user = (fields: Readonly<Record<string, Json>>, content: Json) =>
   JSON.stringify({
     type: "user",
     sessionId: "s1",
     cwd: "/work/app",
     timestamp: fields["ts"],
-    message: { content: text },
+    message: { role: "user", content },
     ...fields,
   });
 
 test("prompts: typed turns and chat messages, not the harness, plugins or scripts", async () => {
+  const mixed = user({ ts: "2026-01-01T00:00:00.000Z", entrypoint: "cli" }, [
+    { type: "text", text: "<system-reminder>injected</system-reminder>  fix the build  " },
+    { type: "text", text: "<bash-stderr>shell output</bash-stderr>" },
+  ]);
+
+  expect(transcriptLine(claude, mixed)?.messages).toEqual([
+    { speaker: "user", text: "fix the build" },
+  ]);
+
   const home = folder({
     ".claude/projects/app/s1.jsonl": [
-      user({ ts: "2026-01-01T00:00:00.000Z", entrypoint: "cli" }, "  fix the build  "),
+      mixed,
       JSON.stringify({ type: "assistant", message: { model: "claude-x" } }),
       user(
         { ts: "2026-01-01T00:01:00.000Z", isMeta: true, origin: { kind: "channel" } },
@@ -432,6 +443,7 @@ test("prompts: typed turns and chat messages, not the harness, plugins or script
   const saved = {
     HOME: process.env["HOME"],
     CLAUDE_CONFIG_DIR: process.env["CLAUDE_CONFIG_DIR"],
+    CLAUDE_CONFIG_DIRS: process.env["CLAUDE_CONFIG_DIRS"],
     CODEX_HOME: process.env["CODEX_HOME"],
     PI_CODING_AGENT_DIR: process.env["PI_CODING_AGENT_DIR"],
   };
@@ -439,6 +451,7 @@ test("prompts: typed turns and chat messages, not the harness, plugins or script
   Object.assign(process.env, {
     HOME: home,
     CLAUDE_CONFIG_DIR: `${home}/.claude`,
+    CLAUDE_CONFIG_DIRS: `${home}/.claude`,
     CODEX_HOME: `${home}/.codex`,
     PI_CODING_AGENT_DIR: `${home}/.pi/agent`,
   });
@@ -472,6 +485,25 @@ test("prompts: typed turns and chat messages, not the harness, plugins or script
     ],
     ["session:codex:c1", "add a test", { cwd: "/work/api", model: "gpt-x" }],
   ]);
+});
+
+test("prompts: overlapping snapshots agree after stripping shell output", async () => {
+  const turn = { session: "s1", ts: "2026-01-01T00:00:00.000Z", cwd: null };
+  const prompt = (text: string) => JSON.stringify({ ...turn, text });
+
+  const data = folder({
+    "raw/prompts/2026-01-01/prompts.jsonl": prompt(
+      "fix the build\n<bash-stderr>juniper</bash-stderr>",
+    ),
+    "raw/prompts/2026-01-02/prompts.jsonl": prompt("fix the build"),
+  });
+
+  const built = await build({ sources: [prompts()] }, data);
+  expect(built.events).toBe(1);
+  const store = open(paths(data).db);
+  expect(store.search("juniper")).toEqual([]);
+  expect(store.search("build")).toHaveLength(1);
+  store.close();
 });
 
 const pr = (repo: string, number: number) => ({
