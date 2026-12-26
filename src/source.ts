@@ -24,6 +24,12 @@ export interface Source {
 
 export const defineSource = (source: Source): Source => source;
 
+export const sourceState = (data: string, name: string) => {
+  const state = `${data}/state/${name}`;
+
+  return { state, failure: `${state}/.fetch-failed` };
+};
+
 export const lines = async function* lines(path: string): AsyncGenerator<string> {
   const decoder = new TextDecoder();
   let pending: string[] = [];

@@ -233,6 +233,7 @@ export default defineSource({
   name: "x-archive",
   rows: ({ dir }) => {
     const me = accountOf(dir);
+    const sharedKey = `x:user:${me.accountId}`;
     const tweets = entries<{ tweet: Tweet }>(dir, "tweets").map(({ tweet }) => tweet);
     const deleted = entries<{ tweet: Tweet }>(dir, "deleted-tweets").map(({ tweet }) => tweet);
     const own = [...tweets, ...deleted].map((tweet) => [tweet, time(tweet.created_at)] as const);
@@ -240,7 +241,7 @@ export default defineSource({
 
     const records: Row[] = [
       thing({
-        id: `x:user:${me.accountId}`,
+        id: sharedKey,
         kind: "user",
         title: me.accountDisplayName,
         url: `https://x.com/${me.username}`,
@@ -266,7 +267,7 @@ export default defineSource({
             edit_of: tweet.edit_info?.edit?.initialTweetId ?? null,
           },
         }),
-        event({ verb: "posted", thing: id, ts: created }),
+        event({ verb: "posted", thing: id, ts: created, sharedKey }),
       );
 
       if (tweet.in_reply_to_status_id_str !== undefined) {
@@ -308,7 +309,7 @@ export default defineSource({
           url: like.expandedUrl,
           created_at: postedAt(like.tweetId),
         }),
-        event({ verb: "liked", thing: id }),
+        event({ verb: "liked", thing: id, sharedKey }),
       );
     }
 
@@ -320,7 +321,7 @@ export default defineSource({
 
       records.push(
         thing({ id, kind: "user", url: following.userLink }),
-        event({ verb: "followed", thing: id }),
+        event({ verb: "followed", thing: id, sharedKey }),
       );
     }
 

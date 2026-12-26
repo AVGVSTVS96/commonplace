@@ -1,6 +1,7 @@
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -11,9 +12,11 @@ import {
 } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { build, errorMessage, paths, snapshotsOf } from "./build.ts";
+import { build, buildInputs, errorMessage, paths, replayCode, snapshotsOf } from "./build.ts";
 import type { Built } from "./build.ts";
 import type { Config } from "./config.ts";
+import { sourceState } from "./source.ts";
+import { builtFrom, upgradeMessage } from "./store.ts";
 
 const FETCH_LIMIT_MS = 30 * 60_000;
 
@@ -50,17 +53,44 @@ const alive = (pid: number): boolean => {
   }
 };
 
-export const locked = async <T>(lock: string, work: () => Promise<T>): Promise<T | null> => {
+const claim = (lock: string) => {
+  const candidate = `${lock}.${crypto.randomUUID()}`;
+  writeFileSync(candidate, String(process.pid), { flag: "wx" });
+
   try {
-    writeFileSync(lock, String(process.pid), { flag: "wx" });
-  } catch {
-    if (alive(Number(readFileSync(lock, "utf-8")))) {
-      return null;
+    linkSync(candidate, lock);
+
+    return true;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "EEXIST") {
+      return false;
+    }
+
+    throw error;
+  } finally {
+    rmSync(candidate, { force: true });
+  }
+};
+
+export const locked = async <T>(lock: string, work: () => Promise<T>): Promise<T | null> => {
+  if (!claim(lock)) {
+    try {
+      if (alive(Number(readFileSync(lock, "utf-8")))) {
+        return null;
+      }
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+        return null;
+      }
+
+      throw error;
     }
 
     rmSync(lock, { force: true });
 
-    return await locked(lock, work);
+    if (!claim(lock)) {
+      return null;
+    }
   }
 
   try {
@@ -79,6 +109,15 @@ const readOnly = (dir: string): void => {
   chmodSync(dir, 0o555);
 };
 
+export const withArchiveLock = async <T>(
+  data: string,
+  work: () => Promise<T>,
+): Promise<T | null> => {
+  mkdirSync(data, { recursive: true });
+
+  return await locked(`${data}/sync.lock`, work);
+};
+
 export interface Synced {
   readonly fetched: readonly string[];
   readonly failed: readonly { readonly source: string; readonly error: string }[];
@@ -90,11 +129,16 @@ export const sync = async (
   data: string,
   log: (line: string) => void,
   limit = FETCH_LIMIT_MS,
-): Promise<Synced | null> => {
-  mkdirSync(data, { recursive: true });
-
-  return await locked(`${data}/sync.lock`, async () => {
+): Promise<Synced | null> =>
+  await withArchiveLock(data, async () => {
     const { raw, db } = paths(data);
+    const previousBuild = existsSync(db) ? builtFrom(db) : undefined;
+
+    if (previousBuild === null) {
+      throw new Error(upgradeMessage);
+    }
+
+    const code = replayCode();
     const date = today();
     const fetched: string[] = [];
     const failed: { source: string; error: string }[] = [];
@@ -121,37 +165,30 @@ export const sync = async (
 
       const final = `${raw}/${source.name}/${name}`;
       const partial = `${raw}/${source.name}/.${name}.partial`;
+      const { state, failure } = sourceState(data, source.name);
+      mkdirSync(state, { recursive: true });
       rmSync(partial, { recursive: true, force: true });
       mkdirSync(partial, { recursive: true });
       log(`fetch ${source.name}`);
 
       try {
-        await within(
-          limit,
-          source.fetch({
-            dir: partial,
-            since: previous?.date ?? null,
-            state: `${data}/state/${source.name}`,
-          }),
-        );
+        await within(limit, source.fetch({ dir: partial, since: previous?.date ?? null, state }));
         readOnly(partial);
         renameSync(partial, final);
-        fetched.push(source.name);
       } catch (error) {
         rmSync(partial, { recursive: true, force: true });
+        writeFileSync(failure, "");
         failed.push({ source: source.name, error: errorMessage(error) });
         log(`${source.name} failed: ${errorMessage(error)}`);
+        continue;
       }
+
+      rmSync(failure, { force: true });
+      fetched.push(source.name);
     }
 
-    const builtAt = existsSync(db) ? statSync(db).mtimeMs : null;
+    const inputs = buildInputs(config, data, code);
+    const stale = previousBuild !== inputs.key;
 
-    const stale =
-      builtAt === null ||
-      config.sources.some((source) =>
-        snapshotsOf(raw, source.name).some((snapshot) => statSync(snapshot.dir).mtimeMs > builtAt),
-      );
-
-    return { fetched, failed, built: stale ? await build(config, data) : null };
+    return { fetched, failed, built: stale ? await build(config, data, inputs) : null };
   });
-};

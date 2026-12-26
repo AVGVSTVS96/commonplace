@@ -1,8 +1,8 @@
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 
-import { digest, event, link, thing, urlRef } from "../src/schema.ts";
-import type { Extra, Ref, Row } from "../src/schema.ts";
+import { digest, event, isOnce, link, thing, urlRef } from "../src/schema.ts";
+import type { Extra, Ref, Row, Verb } from "../src/schema.ts";
 import { csv as records, defineSource, json } from "../src/source.ts";
 
 interface Target extends Ref {
@@ -19,19 +19,21 @@ interface ThingFields {
 
 interface EventFields {
   readonly ts: string | null;
+  readonly key?: string | null;
   readonly text?: string | null;
   readonly collections?: readonly string[];
   readonly extra?: Extra;
 }
 
-const put = (target: Target, fields: ThingFields): Row =>
-  thing({ id: target.id, kind: target.kind, url: target.url, ...fields });
-
-const happened = (
-  verb: "saved" | "liked" | "followed" | "posted",
+const recorded = function* recorded(
+  verb: Verb,
   target: Target,
-  fields: EventFields,
-) => event({ verb, thing: target.id, ...fields, collections: [...(fields.collections ?? [])] });
+  item: ThingFields,
+  action: EventFields,
+): Generator<Row> {
+  yield thing({ ...target, ...item });
+  yield event({ verb, thing: target.id, title: item.title ?? null, url: target.url, ...action });
+};
 
 const fail = (file: string, at: string, reason: string): never => {
   throw new Error(`${file} (${at}): ${reason}`);
@@ -344,6 +346,9 @@ const activityRows = function* activityRows(
 
   const fields = {
     ts,
+    key: isOnce(action)
+      ? null
+      : digest(ts, record.title, titleUrl ?? null, record.description ?? null),
     text: record.description ?? null,
     extra:
       record.details === undefined
@@ -358,17 +363,6 @@ const activityRows = function* activityRows(
 
   const visited = () => (titleUrl === undefined ? null : page(titleUrl)) ?? page(rest);
 
-  const repeat = (
-    verb: "searched" | "visited" | "watched" | "viewed" | "navigated",
-    target: Target,
-  ) =>
-    event({
-      verb,
-      thing: target.id,
-      key: digest(ts, record.title, titleUrl ?? null, record.description ?? null),
-      ...fields,
-    });
-
   // oxlint-disable-next-line eslint/default-case -- the cases cover every non-null Action
   switch (action) {
     case "searched": {
@@ -378,18 +372,23 @@ const activityRows = function* activityRows(
         url: null,
       };
 
-      yield put(query, { title: rest.trim() });
-      yield repeat("searched", query);
+      yield* recorded(action, query, { title: rest.trim() }, fields);
 
       return;
     }
 
     case "visited":
-    case "watched": {
+    case "watched":
+    case "liked":
+    case "saved": {
       const target = linked(visited());
 
-      yield put(target, { title: titleUnlessUrl(rest, target), ...byUploader });
-      yield repeat(action, target);
+      yield* recorded(
+        action,
+        target,
+        { title: titleUnlessUrl(rest, target), ...byUploader },
+        fields,
+      );
 
       return;
     }
@@ -399,8 +398,12 @@ const activityRows = function* activityRows(
         (titleUrl === undefined ? null : placeRef(titleUrl, rest)) ?? visited(),
       );
 
-      yield put(target, { title: titleUnlessUrl(rest, target), ...byUploader });
-      yield repeat("viewed", target);
+      yield* recorded(
+        action,
+        target,
+        { title: titleUnlessUrl(rest, target), ...byUploader },
+        fields,
+      );
 
       return;
     }
@@ -410,18 +413,7 @@ const activityRows = function* activityRows(
         (titleUrl === undefined ? null : destinationRef(titleUrl, rest)) ?? visited(),
       );
 
-      yield put(target, { title: rest });
-      yield repeat("navigated", target);
-
-      return;
-    }
-
-    case "liked":
-    case "saved": {
-      const target = linked(visited());
-
-      yield put(target, { title: titleUnlessUrl(rest, target), ...byUploader });
-      yield happened(action, target, fields);
+      yield* recorded(action, target, { title: rest }, fields);
 
       return;
     }
@@ -429,8 +421,7 @@ const activityRows = function* activityRows(
     case "followed": {
       const target = linked(channel(titleUrl));
 
-      yield put(target, { title: rest });
-      yield happened("followed", target, fields);
+      yield* recorded(action, target, { title: rest }, fields);
     }
   }
 };
@@ -500,13 +491,18 @@ const savedLists = function* savedLists(dir: string): Generator<Row> {
       const note = [row.Note, row.Comment].filter((part) => part.trim() !== "");
       const tags = nonEmpty(row.Tags);
 
-      yield put(target, { title: nonEmpty(row.Title) });
-      yield happened("saved", target, {
-        ts: null,
-        text: note.length === 0 ? null : note.join("\n"),
-        collections: [list],
-        extra: tags === null ? {} : { tags },
-      });
+      yield* recorded(
+        "saved",
+        target,
+        { title: nonEmpty(row.Title) },
+        {
+          ts: null,
+          key: `list:${list}`,
+          text: note.length === 0 ? null : note.join("\n"),
+          collections: [list],
+          extra: tags === null ? {} : { tags },
+        },
+      );
     }
   }
 };
@@ -559,8 +555,7 @@ const places = async function* places(dir: string): AsyncGenerator<Row> {
       (point === null ? null : placeAt(name, point, properties.google_maps_url)) ??
       fail(saved, at, `no place for ${JSON.stringify(name)}`);
 
-    yield put(target, placeFields(properties.location));
-    yield happened("saved", target, {
+    yield* recorded("saved", target, placeFields(properties.location), {
       ts: utc(properties.date, saved, at),
       collections: ["Saved Places"],
     });
@@ -579,8 +574,7 @@ const places = async function* places(dir: string): AsyncGenerator<Row> {
       placeRef(properties.google_maps_url, name) ??
       fail(reviews, at, `no place for ${JSON.stringify(name)}`);
 
-    yield put(target, placeFields(properties.location));
-    yield happened("posted", target, {
+    yield* recorded("posted", target, placeFields(properties.location), {
       ts: utc(properties.date, reviews, at),
       text: properties.review_text_published ?? null,
       extra:
@@ -601,12 +595,16 @@ const places = async function* places(dir: string): AsyncGenerator<Row> {
 
     const target = placeAt(name, point, null);
 
-    yield put(target, { title: name });
-    yield happened("saved", target, {
-      ts: null,
-      text: properties.name,
-      collections: ["Labeled places"],
-    });
+    yield* recorded(
+      "saved",
+      target,
+      { title: name },
+      {
+        ts: null,
+        text: properties.name,
+        collections: ["Labeled places"],
+      },
+    );
   }
 };
 
@@ -624,8 +622,7 @@ const youtube = function* youtube(dir: string): Generator<Row> {
       url: row["Channel Url"],
     };
 
-    yield put(target, { title: row["Channel Title"] });
-    yield happened("followed", target, { ts: null });
+    yield* recorded("followed", target, { title: row["Channel Title"] }, { ts: null });
   }
 
   for (const file of listed(`${root}/playlists`, /-videos\.csv$/u)) {
@@ -633,12 +630,18 @@ const youtube = function* youtube(dir: string): Generator<Row> {
 
     for (const [row, at] of csv(file, ["Video ID", "Playlist Video Creation Timestamp"])) {
       const target = video(row["Video ID"]);
+      const ts = utc(row["Playlist Video Creation Timestamp"], file, at);
 
-      yield put(target, {});
-      yield happened("saved", target, {
-        ts: utc(row["Playlist Video Creation Timestamp"], file, at),
-        collections: [playlist],
-      });
+      yield* recorded(
+        "saved",
+        target,
+        {},
+        {
+          ts,
+          key: `playlist:${playlist}:${ts}`,
+          collections: [playlist],
+        },
+      );
     }
   }
 
@@ -669,14 +672,18 @@ const youtube = function* youtube(dir: string): Generator<Row> {
         url: on.kind === "video" ? `${on.url}&lc=${row["Comment ID"]}` : on.url,
       };
 
-      yield put(on, {});
-      yield put(comment, {
-        text: segments.map((segment) => segment.text ?? "").join(""),
-        created_at: ts,
-        extra: parent === "" ? {} : { parent },
-      });
+      yield thing(on);
+      yield* recorded(
+        "posted",
+        comment,
+        {
+          text: segments.map((segment) => segment.text ?? "").join(""),
+          created_at: ts,
+          extra: parent === "" ? {} : { parent },
+        },
+        { ts },
+      );
       yield link(comment.id, "replies_to", on.id);
-      yield happened("posted", comment, { ts });
     }
   }
 
@@ -692,13 +699,18 @@ const youtube = function* youtube(dir: string): Generator<Row> {
   ])) {
     const ts = utc(row["Video Create Timestamp"], uploads, at);
 
-    yield put(video(row["Video ID"]), {
-      title: row["Video Title (Original)"],
-      text: row["Video Description (Original)"] === "" ? null : row["Video Description (Original)"],
-      created_at: ts,
-      extra: { channel: row["Channel ID"], privacy: row.Privacy },
-    });
-    yield happened("posted", video(row["Video ID"]), { ts });
+    yield* recorded(
+      "posted",
+      video(row["Video ID"]),
+      {
+        title: row["Video Title (Original)"],
+        text:
+          row["Video Description (Original)"] === "" ? null : row["Video Description (Original)"],
+        created_at: ts,
+        extra: { channel: row["Channel ID"], privacy: row.Privacy },
+      },
+      { ts },
+    );
   }
 };
 

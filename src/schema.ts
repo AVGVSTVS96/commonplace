@@ -21,7 +21,7 @@ export const repeatVerbs = [
   "navigated",
 ] as const;
 
-export type Verb = (typeof onceVerbs)[number] | (typeof repeatVerbs)[number];
+export type Verb = string;
 
 export const verbs: readonly string[] = [...onceVerbs, ...repeatVerbs];
 
@@ -31,7 +31,7 @@ export const isOnce = (verb: Verb): boolean => once.has(verb);
 
 export const rels = ["part_of", "replies_to", "quotes", "reposts", "mentions"] as const;
 
-export type Rel = (typeof rels)[number];
+export type Rel = string;
 
 export interface Thing {
   readonly id: string;
@@ -48,10 +48,13 @@ export interface Event {
   readonly verb: Verb;
   readonly thing: string;
   readonly ts: string | null;
+  readonly title?: string | null;
+  readonly url?: string | null;
   readonly text: string | null;
   readonly collections: readonly string[];
   readonly extra: Extra;
   readonly key: string | null;
+  readonly sharedKey?: string;
 }
 
 export interface Link {
@@ -81,6 +84,8 @@ export const thing = (t: Optional<Thing, "id" | "kind">): Row => ({
 export const event = (e: Optional<Event, "verb" | "thing">): Row => ({
   type: "event",
   ts: null,
+  title: null,
+  url: null,
   text: null,
   collections: [],
   extra: {},
@@ -124,8 +129,10 @@ const githubRef = ([owner, name, section, number]: readonly string[]): Ref | nul
 
   const repo = `${owner}/${name}`.toLowerCase();
 
-  if (section === "pull" && numeric.test(number ?? "")) {
-    return { id: `gh:pr:${repo}#${Number(number)}`, kind: "pr" };
+  if ((section === "pull" || section === "issues") && numeric.test(number ?? "")) {
+    const kind = section === "pull" ? "pr" : "issue";
+
+    return { id: `gh:${kind}:${repo}#${Number(number)}`, kind };
   }
 
   return section === undefined ? { id: `gh:repo:${repo}`, kind: "repo" } : null;
@@ -133,11 +140,15 @@ const githubRef = ([owner, name, section, number]: readonly string[]): Ref | nul
 
 const named = (host: string, url: URL): Ref | null => {
   const parts = url.pathname.split("/").filter((part) => part !== "");
-  const [first, second, third] = parts;
+  const [first, second] = parts;
   const watched = url.searchParams.get("v");
 
-  if (tweetHosts.has(host) && second === "status" && numeric.test(third ?? "")) {
-    return { id: `x:tweet:${third}`, kind: "tweet" };
+  if (tweetHosts.has(host)) {
+    const [section, id] = parts.slice(first === "i" && second === "web" ? 2 : 1);
+
+    return section === "status" && numeric.test(id ?? "")
+      ? { id: `x:tweet:${id}`, kind: "tweet" }
+      : null;
   }
 
   if (host === "youtu.be" && first !== undefined) {
@@ -168,7 +179,7 @@ export const urlRef = (href: string): Ref | null => {
       : found;
 
   const host = bareHost(url);
-  const query = [...url.searchParams].filter(([key]) => !key.startsWith("utm_") && key !== "s");
+  const query = [...url.searchParams].filter(([key]) => !key.startsWith("utm_"));
   const search = query.length > 0 ? `?${new URLSearchParams(query).toString()}` : "";
 
   return (
@@ -182,6 +193,7 @@ export const urlRef = (href: string): Ref | null => {
 export const digest = (...fields: readonly (string | null)[]): string =>
   new Bun.CryptoHasher("sha1").update(fields.map((field) => field ?? "").join("|")).digest("hex");
 
+const namePattern = /^[a-z][a-z0-9_-]*$/u;
 const idPattern = /^[a-z][\w-]*(?::[\w-]+)*:\S/u;
 const isoPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
 
@@ -189,11 +201,15 @@ const badTime = (value: string | null): boolean => value !== null && !isoPattern
 
 export const problem = (row: Row): string | null => {
   if (row.type === "link") {
-    return rels.includes(row.rel) ? null : `unknown rel ${JSON.stringify(row.rel)}`;
+    return namePattern.test(row.rel ?? "") ? null : `invalid rel ${JSON.stringify(row.rel)}`;
   }
 
-  if (row.type === "event" && !verbs.includes(row.verb)) {
-    return `unknown verb ${JSON.stringify(row.verb)}`;
+  if (row.type === "event" && !namePattern.test(row.verb ?? "")) {
+    return `invalid verb ${JSON.stringify(row.verb)}`;
+  }
+
+  if (row.type === "event" && row.sharedKey !== undefined && row.key !== null) {
+    return "use either key or sharedKey for an event";
   }
 
   const [what, id, field, time] =

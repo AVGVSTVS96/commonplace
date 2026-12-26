@@ -35,6 +35,7 @@ export default defineSource({
 
       for (const [i, cells] of records.entries()) {
         const bookmark = Object.fromEntries(columns.map((column, c) => [column, cells[c]]));
+        const title = orNull(bookmark["title"]);
         const url = bookmark["url"] ?? "";
         const target = urlRef(url);
         const created = iso(bookmark["created"]);
@@ -45,7 +46,7 @@ export default defineSource({
 
         yield thing({
           ...target,
-          title: orNull(bookmark["title"]),
+          title,
           text: orNull(bookmark["excerpt"]),
           url,
           extra: { cover: orNull(bookmark["cover"]) },
@@ -53,7 +54,10 @@ export default defineSource({
         yield event({
           verb: "saved",
           thing: target.id,
+          key: orNull(bookmark["id"]),
           ts: created,
+          title,
+          url,
           text: orNull(bookmark["note"]),
           collections:
             bookmark["folder"] === "Unsorted" || bookmark["folder"] === undefined

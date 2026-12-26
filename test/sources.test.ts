@@ -238,6 +238,66 @@ test("x: bookmarks with their folders, likes, and only your own posts, from the 
 
 const js = (name: string, value: Json) => `window.YTD.${name}.part0 = ${JSON.stringify(value)}`;
 
+test("X readers agree on one account’s actions and keep another account’s likes distinct", async () => {
+  const profile = (tweet: ReturnType<typeof post>) =>
+    pages({ user: { result: { timeline: timeline(tweet) } } });
+
+  const account = (accountId: string) =>
+    js("account", [
+      { account: { accountId, username: `user${accountId}`, accountDisplayName: "User" } },
+    ]);
+
+  const likeFile = js("like", [
+    { like: { tweetId: "11", fullText: "walrus", expandedUrl: "https://x.com/user8/status/11" } },
+  ]);
+
+  const data = folder({
+    "raw/x/2026-01-01/viewer.json": JSON.stringify({ id: "1" }),
+    "raw/x/2026-01-01/likes.jsonl": profile(post("11", "8", "walrus")),
+    "raw/x/2026-01-01/posts.jsonl": profile(post("12", "1", "mine")),
+    "raw/x-archive/2026-01-02/data/account.js": account("1"),
+    "raw/x-archive/2026-01-02/data/like.js": likeFile,
+    "raw/x-archive/2026-01-02/data/tweets.js": js("tweets", [
+      {
+        tweet: {
+          id_str: "12",
+          created_at: "Thu Jan 01 12:00:00 +0000 2026",
+          full_text: "mine",
+          entities: { urls: [] },
+        },
+      },
+    ]),
+    "raw/x-archive/2026-01-03/data/account.js": account("2"),
+    "raw/x-archive/2026-01-03/data/like.js": likeFile,
+  });
+
+  const built = await build({ sources: [xArchive, x()] }, data);
+  expect(built.outcomes.map((o) => o.error).filter(Boolean)).toEqual([]);
+  const store = open(paths(data).db);
+  const sources = ["x-archive", "x"];
+  expect(store.stats().verbs).toEqual([
+    { verb: "liked", n: 2 },
+    { verb: "posted", n: 1 },
+  ]);
+  const posts = store.timeline({ verb: "posted" });
+  expect(posts).toMatchObject([{ thing_id: "x:tweet:12", sources }]);
+  const live = store.search("walrus", { verb: "liked", source: "x" });
+  expect(live).toMatchObject([{ thing_id: "x:tweet:11", sources }]);
+  const archived = store.timeline({ verb: "liked", source: "x-archive" });
+  expect(archived).toHaveLength(2);
+  expect(archived.map((hit) => hit.id)).toContain(live[0]?.id ?? "");
+  store.close();
+
+  for (const source of [xArchive, x()]) {
+    await build({ sources: [source] }, data);
+    const single = open(paths(data).db);
+    const ids = single.timeline({}).map((hit) => hit.id);
+    expect(ids).toContain(live[0]?.id ?? "");
+    expect(ids).toContain(posts[0]?.id ?? "");
+    single.close();
+  }
+});
+
 test("x-archive: posts with their full text, likes, follows, DMs and Grok", async () => {
   const dir = folder({
     "data/account.js": js("account", [

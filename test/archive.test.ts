@@ -74,6 +74,25 @@ test("urlRef drops www, tracking, fragments, and trailing slashes", () => {
 
 const ids = (hrefs: readonly string[]) => hrefs.map((href) => urlRef(href)?.id ?? null);
 
+test("urlRef keeps distinct searches even when the query key is s", () => {
+  expect(ids(["https://example.com/?s=coffee&utm_source=x", "https://example.com/?s=tea"])).toEqual(
+    ["url:example.com?s=coffee", "url:example.com?s=tea"],
+  );
+});
+
+test("urlRef matches GitHub issues and X archive links to their source records", () => {
+  expect(urlRef("https://github.com/Me/App/issues/3#issuecomment-42")).toEqual({
+    id: "gh:issue:me/app#3",
+    kind: "issue",
+  });
+  expect(urlRef("https://x.com/i/web/status/1590000000000000123?s=20")).toEqual({
+    id: "x:tweet:1590000000000000123",
+    kind: "tweet",
+  });
+  expect(urlRef("https://github.com/Me/App/issues/new")?.kind).toBe("url");
+  expect(urlRef("https://x.com/i/web/status/latest")?.kind).toBe("url");
+});
+
 test("urlRef names posts, videos, repos and pull requests the same from any link", () => {
   expect(
     ids([
@@ -115,18 +134,75 @@ test("the strongest source wins each field, its newest snapshot first, and nulls
   expect(built.orphans).toBe(1);
 });
 
-test("once-verbs merge across sources and keep every collection", async () => {
+test("legacy event rows without title or URL use the item's fields", async () => {
+  const data = scratch();
+  const url = "https://example.com/post?id=1";
+  snapshot(data, "bookmarks", "2026-01-01", [
+    thing({ id: page, kind: "url", title: "Recipe", url }),
+    {
+      type: "event",
+      verb: "saved",
+      thing: page,
+      ts: null,
+      text: "Double the zest",
+      collections: [],
+      extra: {},
+      key: null,
+    },
+  ]);
+  await build(config, data);
+  const store = open(paths(data).db);
+  onTestFinished(store.close);
+
+  expect(store.search("zest", { verb: "saved" })).toMatchObject([{ title: "Recipe", url }]);
+  expect(store.show(`saved:${page}`)).toMatchObject({ event: { title: null, url: null } });
+});
+
+test("an ambiguous legacy citation shows the target and its separate saves", async () => {
   const data = fixture();
   await build(config, data);
   const shown = open(paths(data).db).show(`saved:${page}`);
 
   expect(shown).toMatchObject({
-    event: {
-      collections: ["ideas", "reading"],
-      ts: "2026-01-15T10:00:00.000Z",
-      sources: ["bookmarks", "notes"],
-    },
+    thing: { id: page },
+    events: [
+      { collections: ["ideas"], ts: "2026-01-15T10:00:00.000Z", sources: ["notes"] },
+      { collections: ["reading"], ts: null, sources: ["bookmarks"] },
+    ],
   });
+});
+
+test("show flags omitted events and links only when there are more results", async () => {
+  const data = scratch();
+
+  const rows = ["page:a", "page:b"].flatMap((id, extra) => [
+    thing({ id, kind: "page" }),
+    ...Array.from({ length: 100 + extra }, (_, i) =>
+      event({ verb: "visited", thing: id, key: `${id}:${i}` }),
+    ),
+    ...Array.from({ length: 200 + extra }, (_, i) => link(id, "mentions", `note:${i}`)),
+  ]);
+
+  snapshot(data, "notes", "2026-01-01", rows);
+  await build(config, data);
+  const store = open(paths(data).db);
+  onTestFinished(store.close);
+
+  const complete = store.show("page:a");
+  expect(complete?.events).toHaveLength(100);
+  expect(complete?.links).toHaveLength(200);
+  expect(complete).not.toHaveProperty("has_more_events");
+  expect(complete).not.toHaveProperty("has_more_links");
+
+  const partial = store.show("page:b");
+  expect(partial).toMatchObject({ has_more_events: true, has_more_links: true });
+  expect(partial?.events).toHaveLength(100);
+  expect(partial?.links).toHaveLength(200);
+
+  const action = store.show("notes:page:b:0");
+  expect(action).toMatchObject({ has_more_links: true });
+  expect(action?.links).toHaveLength(200);
+  expect(action).not.toHaveProperty("has_more_events");
 });
 
 test("a bad row fails its whole snapshot and the build says where", async () => {
@@ -137,6 +213,37 @@ test("a bad row fails its whole snapshot and the build says where", async () => 
   expect(failed[0]?.error).toContain('thing id "no scheme"');
 });
 
+test("stats distinguish the latest indexed snapshot from a failed replay on the same day", async () => {
+  const data = scratch();
+  const good = thing({ id: "note:good", kind: "note" });
+  const bad = thing({ id: "no scheme", kind: "note" });
+  snapshot(data, "notes", "2026-02-12.1200", [good]);
+  snapshot(data, "notes", "2026-02-12.1300", [bad]);
+  snapshot(data, "bookmarks", "2026-02-13", [bad]);
+  await build(config, data);
+  const store = open(paths(data).db, config);
+
+  expect(store.stats().sources).toMatchObject([
+    {
+      source: "bookmarks",
+      latest: null,
+      latest_snapshot: null,
+      latest_failed_snapshot: "2026-02-13",
+      failed: 1,
+      fetch_failed_at: null,
+    },
+    {
+      source: "notes",
+      latest: "2026-02-12",
+      latest_snapshot: "2026-02-12.1200",
+      latest_failed_snapshot: "2026-02-12.1300",
+      failed: 1,
+      things: 1,
+    },
+  ]);
+  store.close();
+});
+
 test("redacted rows never reach the database, and their events go with them", async () => {
   const data = fixture();
   await build({ ...config, redact: (row) => row.type === "thing" && row.id === "note:1" }, data);
@@ -145,6 +252,39 @@ test("redacted rows never reach the database, and their events go with them", as
   expect(store.show("note:1")).toBeNull();
   expect(store.search("diary")).toEqual([]);
   expect(store.timeline({ verb: "posted" })).toEqual([]);
+});
+
+test("a public copy cannot restore a redacted item's actions or links from the same snapshot", async () => {
+  const data = scratch();
+  const title = "Confidential";
+  const url = "https://example.com/post?id=1&utm_campaign=private";
+  snapshot(data, "bookmarks", "2026-01-01", [
+    event({ verb: "saved", thing: page, title, url, text: "draft" }),
+    link(page, "mentions", "note:1"),
+    thing({ id: page, kind: "url", title, url }),
+    thing({ id: "note:1", kind: "note" }),
+    link("note:1", "mentions", page),
+  ]);
+  snapshot(data, "notes", "2026-01-01", [
+    thing({ id: page, kind: "url", title: "Public" }),
+    event({ verb: "visited", thing: page }),
+  ]);
+
+  const built = await build(
+    { ...config, redact: (row) => row.type === "thing" && row.title === title },
+    data,
+  );
+
+  const store = open(paths(data).db);
+  onTestFinished(store.close);
+  expect(store.search("confidential OR private OR draft")).toEqual([]);
+  expect(store.timeline({})).toMatchObject([{ what: "visited", title: "Public" }]);
+  expect(store.show(page)).toMatchObject({ thing: { sources: ["notes"] }, links: [] });
+  expect(built.outcomes.find((o) => o.source === "bookmarks")).toMatchObject({
+    redacted: 4,
+    events: 0,
+    links: 0,
+  });
 });
 
 test("timeline compares times as instants, whatever offset they're written in", async () => {
@@ -218,7 +358,7 @@ test("search falls back to plain words when the query isn't FTS5 syntax", async 
   ).toEqual(["note:1"]);
 });
 
-test("sync snapshots each source once a day, read-only, and leaves nothing behind on failure", async () => {
+test("sync publishes read-only snapshots once a day and reports a failed first fetch", async () => {
   const data = scratch();
   let calls = 0;
 
@@ -254,6 +394,50 @@ test("sync snapshots each source once a day, read-only, and leaves nothing behin
   expect(calls).toBe(1);
   expect(statSync(`${paths(data).raw}/notes/${date}/rows.jsonl`).mode % 0o1000).toBe(0o444);
   expect(readdirSync(`${paths(data).raw}/broken`)).toEqual([]);
+
+  const store = open(paths(data).db, both);
+  const [failure] = store.stats().sources;
+  expect(failure).toMatchObject({ source: "broken", snapshots: 0, latest: null, failed: 0 });
+  expect(failure?.fetch_failed_at).toBeString();
+  store.close();
+});
+
+test("stats notice fetch failures without a rebuild and clear them after recovery", async () => {
+  const data = scratch();
+  let offline = true;
+
+  const notes = defineSource({
+    ...fromFile("notes"),
+    fetch: async ({ dir }) => {
+      if (offline) {
+        throw new Error("private provider details");
+      }
+
+      await Bun.write(`${dir}/rows.jsonl`, "");
+    },
+  });
+
+  const sources = defineConfig({ sources: [notes, fromFile("unused-export")] });
+  snapshot(data, "notes", "2001-01-01", [thing({ id: "note:1", kind: "note" })]);
+  await build(sources, data);
+  const store = open(paths(data).db, sources);
+  expect(store.stats().sources).toMatchObject([{ source: "notes", fetch_failed_at: null }]);
+
+  const failed = await sync(sources, data, () => {});
+  expect(failed?.built).toBeNull();
+  const stats = store.stats();
+  expect(stats.sources).toMatchObject([{ source: "notes", latest: "2001-01-01", failed: 0 }]);
+  expect(stats.sources[0]?.fetch_failed_at).toBeString();
+  expect(JSON.stringify(stats)).not.toContain("private provider details");
+  store.close();
+
+  offline = false;
+  await sync(sources, data, () => {});
+  const recovered = open(paths(data).db, sources);
+  expect(recovered.stats().sources).toMatchObject([
+    { source: "notes", snapshots: 2, failed: 0, fetch_failed_at: null },
+  ]);
+  recovered.close();
 });
 
 test("a fetch that never ends fails at its limit, and the sources after it still run", async () => {
@@ -308,6 +492,7 @@ test("a source with `every` waits that many days, and gets its own state directo
     name: "weekly",
     every: 7,
     fetch: async ({ dir, state }) => {
+      expect(statSync(state).isDirectory()).toBeTrue();
       states.push(state);
       await Bun.write(`${dir}/rows.jsonl`, "");
     },
@@ -395,17 +580,17 @@ test("search filters by kind, verb, source, collection, and dates, and stats lis
   const store = open(paths(data).db);
 
   expect(store.search("memory", { kind: "note" }).map((h) => h.id)).toEqual(["note:recent"]);
-  expect(store.search("memory", { verb: "liked" }).map((h) => h.id)).toEqual([
+  expect(store.search("memory", { verb: "liked" }).map((h) => h.thing_id)).toEqual([
     "url:old.example/mem",
   ]);
   expect(store.search("memory", { source: "notes" }).map((h) => h.id)).toEqual(["note:recent"]);
-  expect(store.search("memory", { collection: "inspiration" }).map((h) => h.id)).toEqual([
-    "note:recent",
-  ]);
+  const saved = store.search("memory", { collection: "inspiration" });
+  expect(saved).toMatchObject([{ thing_id: "note:recent", what: "saved" }]);
   expect(store.search("memory", { since: "2026-01-01" }).map((h) => h.id)).toEqual(["note:recent"]);
-  expect(store.search("", { collection: "inspiration" }).map((h) => h.id)).toEqual([
-    "saved:note:recent",
-  ]);
+  expect(store.search("", { collection: "inspiration" }).map((h) => h.id)).toEqual(
+    saved.map((h) => h.id),
+  );
+  expect(store.show("saved:note:recent")?.event?.["id"]).toBe(saved[0]?.id);
   expect(store.stats().collections).toEqual([
     { collection: "ideas", n: 1 },
     { collection: "inspiration", n: 1 },

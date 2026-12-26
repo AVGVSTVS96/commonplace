@@ -562,6 +562,7 @@ export const x = ({ session = "x" }: XOptions = {}) => {
               yield event({
                 verb,
                 thing: id,
+                sharedKey: `x:user:${viewer.id}`,
                 ts: verb === "posted" ? iso(tweet.legacy?.created_at) : null,
                 collections,
               });

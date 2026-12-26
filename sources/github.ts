@@ -448,6 +448,8 @@ export const github = ({
           yield event({
             verb: "saved",
             thing: id,
+            title: star.repo.full_name,
+            url: star.repo.html_url,
             ts: iso(star.starred_at),
             collections: ["github stars"],
           });
