@@ -1,8 +1,8 @@
 {
   "name": "commonplace",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Your personal data kit for agents: your accounts, local files and exports in one archive on your machine, searched through a CLI and MCP server.",
+  "description": "Build a local archive from your accounts, files and exports. Search it from the command line or give agents read access over MCP.",
   "license": "MIT",
   "bin": {
     "commonplace": "src/cli.ts"

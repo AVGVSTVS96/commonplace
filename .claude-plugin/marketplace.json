@@ -4,13 +4,13 @@
     "name": "AVGVSTVS96"
   },
   "metadata": {
-    "description": "commonplace: a commonplace book for the age of agents."
+    "description": "A personal data kit for agents."
   },
   "plugins": [
     {
       "name": "commonplace",
       "source": "./",
-      "description": "Your personal data kit for agents: search your own archive over MCP, keep it current, and add sources."
+      "description": "Search your local commonplace archive, add sources to your own repo and sync when a Claude Code session ends."
     }
   ]
 }

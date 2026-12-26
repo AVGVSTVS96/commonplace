@@ -1,7 +1,7 @@
 {
   "name": "commonplace",
-  "version": "0.1.0",
-  "description": "Your personal data kit for agents: search your own archive over MCP, keep it current, and add sources.",
+  "version": "0.2.0",
+  "description": "Search your local commonplace archive, add sources to your own repo and sync when a Claude Code session ends.",
   "author": { "name": "AVGVSTVS96", "url": "https://github.com/AVGVSTVS96" },
   "homepage": "https://github.com/AVGVSTVS96/commonplace",
   "repository": "https://github.com/AVGVSTVS96/commonplace",
